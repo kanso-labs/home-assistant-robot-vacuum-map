@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.13.8](https://github.com/kanso-labs/home-assistant-robot-vacuum-map/compare/v0.13.7...v0.13.8) (2026-12-08)
+
+
+### Bug Fixes
+
+* update dependency vacuum-map-parser-ijai to v0.1.2 ([#269](https://github.com/kanso-labs/home-assistant-robot-vacuum-map/issues/269)) ([c09c6f7](https://github.com/kanso-labs/home-assistant-robot-vacuum-map/commit/c09c6f7feb59b0123f3b7e04b811686031b0c4fc))
+
 ## [0.13.7](https://github.com/kanso-labs/home-assistant-robot-vacuum-map/compare/v0.13.6...v0.13.7) (2026-12-01)
 
 
