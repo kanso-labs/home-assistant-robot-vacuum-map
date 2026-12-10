@@ -1,6 +1,7 @@
 MIT License
 
 Copyright (c) 2020 Piotr Machowski
+Copyright (c) 2026 Bartek Igielski
 Copyright (c) 2026 Kanso Labs
 
 Permission is hereby granted, free of charge, to any person obtaining a copy of

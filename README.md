@@ -8,10 +8,12 @@ A Home Assistant integration that draws a live map of your robot vacuum from
 Xiaomi's cloud, with no rooting. It reads Xiaomi, Roborock, Dreame, Viomi,
 Roidmi and iJai vacuums.
 
-It is a kanso-labs copy of Piotr Machowski's
+It is built on Bartek Igielski's
+[Better Xiaomi Cloud Map Extractor](https://github.com/Igloczek/better-xiaomi-cloud-map-extractor),
+itself a fork of Piotr Machowski's
 [Xiaomi Cloud Map Extractor](https://github.com/PiotrMachowski/Home-Assistant-custom-components-Xiaomi-Cloud-Map-Extractor),
-with a domain of its own, `robot_vacuum_map`, so the two can be installed side
-by side.
+with a domain of its own, `robot_vacuum_map`, so it can be installed beside
+either. [FORK.md](./FORK.md) lists what it does differently from Better.
 
 <img src="https://raw.githubusercontent.com/kanso-labs/home-assistant-robot-vacuum-map/main/images/map_no_rooms.png" width="48%" alt="A map drawn without rooms">
 <img src="https://raw.githubusercontent.com/kanso-labs/home-assistant-robot-vacuum-map/main/images/map_rooms.png" width="48%" alt="The same map with its rooms coloured">
@@ -87,7 +89,7 @@ The map API is chosen from the vacuum's model when it is set up:
 | iJai     | `ijai.vacuum.*`, and `xiaomi.vacuum.b106eu`, `c103` and `d106gl`                                  |
 | Xiaomi   | Every other `xiaomi.vacuum.*`, among them the Xiaomi Robot Vacuum S20+ (`xiaomi.vacuum.b108gl`)   |
 
-Upstream's README lists the models it was tested on.
+Better's and Piotr Machowski's READMEs list the models they were tested on.
 
 ## Troubleshooting
 
@@ -139,7 +141,7 @@ and covers how to report, propose and submit.
 
 [AGENTS.md](./AGENTS.md) is the working reference for anything specific to this
 repository: its layout, how releases reach an installed instance, how changes
-come in from upstream, and the traps that have already caught someone. It is
+come in from Better, and the traps that have already caught someone. It is
 written for people and coding agents alike.
 
 Participation is governed by the
@@ -148,18 +150,22 @@ Participation is governed by the
 ## License
 
 This integration is MIT licensed. See [LICENSE.md](./LICENSE.md), which keeps
-Piotr Machowski's copyright notice beside Kanso Labs', as the licence requires
-of a copy.
+Piotr Machowski's copyright notice, and Bartek Igielski's for Better, beside
+Kanso Labs', as the licence requires of a copy.
 
 It is built on others' work:
 
+- [Bartek Igielski (Igloczek)](https://github.com/Igloczek), for
+  [Better Xiaomi Cloud Map Extractor](https://github.com/Igloczek/better-xiaomi-cloud-map-extractor),
+  whose integration this is, renamed: its cloud login and session, repairs,
+  health diagnostics and live data for the Xiaomi models.
 - [Piotr Machowski](https://github.com/PiotrMachowski), for the
   [Xiaomi Cloud Map Extractor](https://github.com/PiotrMachowski/Home-Assistant-custom-components-Xiaomi-Cloud-Map-Extractor)
-  this is a copy of, and the `vacuum-map-parser` packages behind every map API.
+  both are built on, and the `vacuum-map-parser` packages behind every map API.
 - [almirus](https://github.com/almirus), for the Xiaomi Robot Vacuum S20+ work
   in
   [upstream pull request #750](https://github.com/PiotrMachowski/Home-Assistant-custom-components-Xiaomi-Cloud-Map-Extractor/pull/750).
-- The projects upstream credits:
+- The projects Piotr Machowski credits:
   [openHAB miIO add-on](https://github.com/openhab/openhab-addons/tree/main/bundles/org.openhab.binding.miio/src/main/java/org/openhab/binding/miio)
   and
   [Xiaomi Robot Vacuum Protocol](https://github.com/marcelrv/XiaomiRobotVacuumProtocol)
