@@ -6,13 +6,15 @@
       "cloud_no_devices": "No vacuums found for this Xiaomi Cloud account.",
       "reauth_successful": "Re-authentication was successful",
       "reauth_wrong_vacuum": "The selected vacuum is not the one this entry was configured for.",
-      "unknown": "Unexpected error"
+      "unknown": "Unexpected error",
+      "vacuum_without_mac": "Xiaomi Cloud lists this vacuum without a MAC address, which the integration needs to tell vacuums apart. Open the vacuum in the Xiaomi Home app so it reports in, then add it again."
     },
     "error": {
       "cannot_connect": "Could not reach Xiaomi Cloud. Check Home Assistant's internet connection, then submit to try again.",
       "cloud_login_error": "Xiaomi rejected the login. Check the username and password.",
       "cloud_no_devices": "No vacuums found for this Xiaomi Cloud account.",
       "invalid_captcha": "Invalid captcha provided, try again.",
+      "invalid_token": "The token must be 32 characters, using only 0-9 and a-f. Copy it again from Xiaomi Cloud or your token extractor, without anything around it.",
       "invalid_two_factor_code": "Xiaomi did not accept this code. Enter the newest code Xiaomi sent, or leave the field empty and submit after verifying through the page linked above.",
       "invalid_vacuum": "Connection to vacuum failed, please check the configuration.",
       "qr_code_unavailable": "Xiaomi did not hand out a QR code. Submit to try again in a moment, or log in with username and password instead.",
@@ -593,7 +595,8 @@
     "device_not_found": {
       "fix_flow": {
         "error": {
-          "cannot_connect": "Could not reach Xiaomi Cloud. Check Home Assistant's internet connection."
+          "cannot_connect": "Could not reach Xiaomi Cloud. Check Home Assistant's internet connection.",
+          "invalid_token": "The token must be 32 characters, using only 0-9 and a-f. Copy it again from Xiaomi Cloud or your token extractor, without anything around it."
         },
         "step": {
           "confirm_device": {
@@ -642,7 +645,8 @@
     "map_download_failing": {
       "fix_flow": {
         "error": {
-          "cannot_connect": "Could not reach Xiaomi Cloud. Check Home Assistant's internet connection."
+          "cannot_connect": "Could not reach Xiaomi Cloud. Check Home Assistant's internet connection.",
+          "invalid_token": "The token must be 32 characters, using only 0-9 and a-f. Copy it again from Xiaomi Cloud or your token extractor, without anything around it."
         },
         "step": {
           "confirm_device": {
@@ -710,7 +714,8 @@
     "vacuum_token": {
       "fix_flow": {
         "error": {
-          "cannot_connect": "Could not reach Xiaomi Cloud. Check Home Assistant's internet connection."
+          "cannot_connect": "Could not reach Xiaomi Cloud. Check Home Assistant's internet connection.",
+          "invalid_token": "The token must be 32 characters, using only 0-9 and a-f. Copy it again from Xiaomi Cloud or your token extractor, without anything around it."
         },
         "step": {
           "confirm_device": {
@@ -759,7 +764,8 @@
     "vacuum_unreachable": {
       "fix_flow": {
         "error": {
-          "cannot_connect": "Could not reach Xiaomi Cloud. Check Home Assistant's internet connection."
+          "cannot_connect": "Could not reach Xiaomi Cloud. Check Home Assistant's internet connection.",
+          "invalid_token": "The token must be 32 characters, using only 0-9 and a-f. Copy it again from Xiaomi Cloud or your token extractor, without anything around it."
         },
         "step": {
           "confirm_device": {
