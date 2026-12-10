@@ -592,6 +592,14 @@
     }
   },
   "issues": {
+    "cloud_unavailable": {
+      "description": "For over 30 minutes, Home Assistant hasn't been able to get a new map of {name}: Xiaomi Cloud isn't answering. Either Home Assistant's internet connection or DNS isn't working, or Xiaomi Cloud itself is down.\n\nThe map shown is the last one, from {last_map}. Check that Home Assistant can reach the internet. Nothing in this integration needs changing; this warning goes away by itself once Xiaomi Cloud answers again.",
+      "title": "Xiaomi Cloud isn't answering for {name}"
+    },
+    "cloud_unavailable_no_map": {
+      "description": "For over 30 minutes, Home Assistant hasn't been able to get the map of {name}: Xiaomi Cloud isn't answering. Either Home Assistant's internet connection or DNS isn't working, or Xiaomi Cloud itself is down.\n\nThere is no map to show until it answers. Check that Home Assistant can reach the internet. Nothing in this integration needs changing; this warning goes away by itself once Xiaomi Cloud answers again.",
+      "title": "Xiaomi Cloud isn't answering for {name}"
+    },
     "device_not_found": {
       "fix_flow": {
         "error": {
