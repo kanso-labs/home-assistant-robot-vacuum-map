@@ -8,7 +8,7 @@ from .vacuums.vacuum_roidmi import RoidmiCloudVacuum
 from .vacuums.vacuum_unsupported import UnsupportedCloudVacuum
 from .vacuums.vacuum_viomi import ViomiCloudVacuum
 from .vacuums.vacuum_ijai import IjaiCloudVacuum
-from .vacuums.vacuum_xiaomi import XiaomiCloudVacuum
+from .vacuums.vacuum_xiaomi_extended import ExtendedXiaomiCloudVacuum
 
 AVAILABLE_VACUUM_PLATFORMS: dict[VacuumApi, type[BaseXiaomiCloudVacuum]] = {v.vacuum_platform(): v for v in [
     RoborockCloudVacuum,
@@ -16,6 +16,6 @@ AVAILABLE_VACUUM_PLATFORMS: dict[VacuumApi, type[BaseXiaomiCloudVacuum]] = {v.va
     RoidmiCloudVacuum,
     DreameCloudVacuum,
     IjaiCloudVacuum,
-    XiaomiCloudVacuum,
+    ExtendedXiaomiCloudVacuum,
     UnsupportedCloudVacuum
 ]}

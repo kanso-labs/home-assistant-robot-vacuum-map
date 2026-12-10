@@ -436,9 +436,39 @@ class XiaomiCloudMapExtractorConnector:
             self._config.texts,
             self._config.fit_to_explored,
             self._health,
+            self._config.live_properties,
         )
         vacuum_class = AVAILABLE_VACUUM_PLATFORMS.get(self._used_api, UnsupportedCloudVacuum)
         return vacuum_class(vacuum_config)
+
+    async def redraw(self: Self) -> XiaomiCloudMapExtractorData | None:
+        """The map drawn again from its last download, with newer live data (Xiaomi Home, xiaomi_home.py).
+
+        Asks neither the vacuum nor the cloud, and draws nothing while automatic updates are off. None
+        when there is nothing new to draw; otherwise a copy of the data, as `get_data` returns.
+        """
+        async with self._lock:
+            cache = self._map_cache
+            if not self._auto_update or self._vacuum_connector is None or cache.map_data is None \
+                    or cache.map_data_raw is None:
+                return None
+            map_data = await self._vacuum_connector.redraw(cache.map_data_raw)
+            if map_data is None:
+                return None
+            map_data.map_name = cache.map_data.map_name
+            image = await asyncio.to_thread(to_image, map_data)
+            cache.map_data = map_data
+            if image != cache.map_image:
+                cache.map_image = image
+                # The image entity's frontend fetches the image again only when this moves.
+                cache.last_real_update_timestamp = datetime.now()
+            return dataclasses.replace(cache)
+
+    def position_property(self: Self) -> tuple[int, int] | None:
+        """The MIoT property the vacuum publishes its position in, where a change to it can be redrawn."""
+        return AVAILABLE_VACUUM_PLATFORMS.get(self._used_api, UnsupportedCloudVacuum).position_property(
+            self._config.model
+        )
 
     def force_refresh(self):
         self._forced_refresh = True

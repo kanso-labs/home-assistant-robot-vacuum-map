@@ -130,6 +130,18 @@ class BaseXiaomiCloudVacuum(ABC):
     def vacuum_platform() -> VacuumApi:
         pass
 
+    @staticmethod
+    def position_property(model: str) -> tuple[int, int] | None:
+        """The MIoT property whose changes `redraw` can draw without a download, where there is one."""
+        return None
+
+    async def redraw(self: Self, raw_map: bytes) -> MapData | None:
+        """The map parsed again from its last download, with newer live data; asks neither the vacuum nor the cloud.
+
+        None means there is nothing new to draw, as for every vacuum without live data.
+        """
+        return None
+
     @property
     @abstractmethod
     def map_archive_extension(self: Self) -> str:
