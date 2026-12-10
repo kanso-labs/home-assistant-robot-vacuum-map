@@ -93,9 +93,6 @@ jobs:
       - name: Set up mise
         uses: jdx/mise-action@v5.6.0
 
-      - name: Check Python formatting
-        run: uv run --locked --only-group lint ruff format --check
-
       - name: Lint Python
         run: uv run --locked --only-group lint ruff check
 

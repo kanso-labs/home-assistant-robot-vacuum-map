@@ -5,13 +5,13 @@ from dataclasses import dataclass
 from typing import Any
 
 from homeassistant.components.switch import (
-    DOMAIN,
+    DOMAIN as SWITCH_DOMAIN,
     SwitchEntity,
     SwitchEntityDescription,
 )
 from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
 from .coordinator import XiaomiCloudMapExtractorDataUpdateCoordinator
 from .entity import XiaomiCloudMapExtractorEntity
@@ -20,9 +20,7 @@ from .types import XiaomiCloudMapExtractorConfigEntry
 
 @dataclass(frozen=True, kw_only=True)
 class XiaomiCloudMapExtractorSwitchEntityDescription(SwitchEntityDescription):
-    set_fn: Callable[
-        [XiaomiCloudMapExtractorDataUpdateCoordinator, bool], Coroutine[Any, Any, None]
-    ]
+    set_fn: Callable[[XiaomiCloudMapExtractorDataUpdateCoordinator, bool], Coroutine[Any, Any, None]]
     is_on_fn: Callable[[XiaomiCloudMapExtractorDataUpdateCoordinator], bool]
 
 
@@ -40,9 +38,9 @@ SWITCH_TYPES: tuple[XiaomiCloudMapExtractorSwitchEntityDescription, ...] = (
 
 
 async def async_setup_entry(
-    hass: HomeAssistant,
-    config_entry: XiaomiCloudMapExtractorConfigEntry,
-    async_add_entities: AddEntitiesCallback,
+        hass: HomeAssistant,
+        config_entry: XiaomiCloudMapExtractorConfigEntry,
+        async_add_entities: AddConfigEntryEntitiesCallback,
 ) -> None:
     coordinator = config_entry.runtime_data.coordinator
 
@@ -56,12 +54,12 @@ class XiaomiCloudMapExtractorSwitchEntity(XiaomiCloudMapExtractorEntity, SwitchE
     entity_description: XiaomiCloudMapExtractorSwitchEntityDescription
 
     def __init__(
-        self,
-        coordinator: XiaomiCloudMapExtractorDataUpdateCoordinator,
-        config_entry: XiaomiCloudMapExtractorConfigEntry,
-        description: XiaomiCloudMapExtractorSwitchEntityDescription,
+            self,
+            coordinator: XiaomiCloudMapExtractorDataUpdateCoordinator,
+            config_entry: XiaomiCloudMapExtractorConfigEntry,
+            description: XiaomiCloudMapExtractorSwitchEntityDescription,
     ) -> None:
-        super().__init__(coordinator, config_entry, DOMAIN, description.key)
+        super().__init__(coordinator, config_entry, SWITCH_DOMAIN, description.key)
 
         self.entity_description = description
 
@@ -69,10 +67,12 @@ class XiaomiCloudMapExtractorSwitchEntity(XiaomiCloudMapExtractorEntity, SwitchE
     def is_on(self) -> bool | None:
         return self.entity_description.is_on_fn(self.coordinator)
 
-    async def async_turn_on(self) -> None:
+    async def async_turn_on(self, **kwargs: Any) -> None:
         await self.entity_description.set_fn(self.coordinator, True)
+        self.async_write_ha_state()  # a refresh with an unchanged map writes no state
         await self.coordinator.async_request_refresh()
 
-    async def async_turn_off(self) -> None:
+    async def async_turn_off(self, **kwargs: Any) -> None:
         await self.entity_description.set_fn(self.coordinator, False)
+        self.async_write_ha_state()
         await self.coordinator.async_request_refresh()

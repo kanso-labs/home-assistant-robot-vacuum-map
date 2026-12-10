@@ -1,79 +1,202 @@
-"""Fixtures shared by every test."""
+"""Shared fixtures.
 
+The Xiaomi cloud and the vacuum are never contacted: the config flow talks to a mocked
+`XiaomiCloudConnector`, and setup uses a mocked `XiaomiCloudMapExtractorConnector`.
+"""
+
+from __future__ import annotations
+
+import json
+import string
 from collections.abc import Generator
-from unittest.mock import AsyncMock, patch
+from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from homeassistant.const import (
-    CONF_DEVICE_ID,
-    CONF_HOST,
-    CONF_MAC,
-    CONF_MODEL,
-    CONF_NAME,
-    CONF_PASSWORD,
-    CONF_TOKEN,
-    CONF_USERNAME,
-)
-from pytest_homeassistant.common import MockConfigEntry
-from vacuum_map_parser_base.config.drawable import Drawable
-from vacuum_map_parser_base.config.size import Sizes
+import voluptuous as vol
+from homeassistant.data_entry_flow import FlowManager, FlowResultType
+from homeassistant import block_async_io
 
-from custom_components.robot_vacuum_map.config_flow import (
-    XiaomiCloudMapExtractorFlowHandler,
-)
 from custom_components.robot_vacuum_map.connector.model import (
+    XiaomiCloudMapExtractorConnectorStatus,
     XiaomiCloudMapExtractorData,
 )
-from custom_components.robot_vacuum_map.const import (
-    CONF_COLORS,
-    CONF_DRAWABLES,
-    CONF_IMAGE_CONFIG,
-    CONF_ROOM_COLORS,
-    CONF_SERVER,
-    CONF_SIZES,
-    CONF_TEXTS,
-    CONF_USED_MAP_API,
-    DOMAIN,
+from custom_components.robot_vacuum_map.connector.xiaomi_cloud.connector import (
+    XiaomiCloudDeviceInfo,
 )
 
-MAC = "aa:bb:cc:dd:ee:ff"
+from .const import VACUUM_DEVICE
 
 
-@pytest.fixture
-def config_entry() -> MockConfigEntry:
-    """A config entry shaped the way the config flow creates one."""
-    return MockConfigEntry(
-        domain=DOMAIN,
-        title="S20+",
-        unique_id=MAC,
-        data={
-            CONF_DEVICE_ID: "123456789",
-            CONF_HOST: "192.0.2.10",
-            CONF_MAC: MAC,
-            CONF_MODEL: "xiaomi.vacuum.b108gl",
-            CONF_NAME: "S20+",
-            CONF_PASSWORD: "password",
-            CONF_SERVER: "de",
-            CONF_TOKEN: "0" * 32,
-            CONF_USED_MAP_API: "XIAOMI",
-            CONF_USERNAME: "user@example.com",
-        },
-        options={
-            CONF_COLORS: XiaomiCloudMapExtractorFlowHandler._default_colors(),
-            CONF_DRAWABLES: [drawable.value for drawable in Drawable],
-            CONF_IMAGE_CONFIG: XiaomiCloudMapExtractorFlowHandler._default_image_config(),
-            CONF_ROOM_COLORS: {},
-            CONF_SIZES: {size.value: value for size, value in Sizes.SIZES.items()},
-            CONF_TEXTS: [],
-        },
+@pytest.fixture(autouse=True)
+def auto_enable_custom_integrations(enable_custom_integrations: None) -> None:
+    """Load custom_components/ in every test."""
+
+
+TRANSLATIONS = json.loads(
+    (Path(__file__).parents[1] / "custom_components/robot_vacuum_map/translations/en.json").read_text()
+)
+# Reasons Home Assistant translates itself.
+COMMON_ABORTS = {"already_configured", "already_in_progress"}
+
+
+def _placeholders(text: str) -> set[str]:
+    return {name for _, name, _, _ in string.Formatter().parse(text) if name}
+
+
+def assert_renders(texts: dict, result: dict) -> None:
+    """The frontend can show this flow result: every text exists and gets each placeholder it uses.
+
+    A missing placeholder shows as `MISSING_VALUE` in the frontend (the QR login step, upstream #795).
+    """
+    texts = {"abort": {}, "error": {}, "step": {}, "progress": {}, **texts}
+    kind, step_id = result["type"], result.get("step_id")
+    provided = set(result.get("description_placeholders") or {})
+    if kind is FlowResultType.ABORT:
+        reason = result["reason"]
+        assert reason in COMMON_ABORTS or reason in texts["abort"], f"abort reason {reason!r} is not translated"
+        used = [texts["abort"].get(reason, "")]
+    elif kind is FlowResultType.SHOW_PROGRESS:
+        used = [texts["progress"][result["progress_action"]]]
+    elif kind in (FlowResultType.FORM, FlowResultType.MENU):
+        step = texts["step"].get(step_id)
+        assert step is not None, f"step {step_id!r} is not translated"
+        used = [step.get("title", ""), step.get("description", "")]
+        for error in (result.get("errors") or {}).values():
+            assert error in texts["error"], f"error {error!r} of step {step_id!r} is not translated"
+        for option in result.get("menu_options") or []:
+            assert option in step.get("menu_options", {}), f"menu option {option!r} is not translated"
+        # A form field without a label shows its raw key.
+        fields = result.get("data_schema") if kind is FlowResultType.FORM else None
+        for field in (fields or vol.Schema({})).schema:
+            if step_id == "room_colors_step2" and str(field).isdigit():
+                continue  # one field per room, labelled with the room id itself
+            assert str(field) in step.get("data", {}), f"field {str(field)!r} of step {step_id!r} has no label"
+    else:
+        return
+    missing = set().union(*(_placeholders(text) for text in used)) - provided
+    assert not missing, f"{kind} {step_id or result.get('reason')!r} lacks placeholders {sorted(missing)}"
+
+
+@pytest.fixture(autouse=True)
+def flow_results_render() -> Generator[None]:
+    """Checks every config, options and repair flow result of this integration against translations/en.json."""
+    from homeassistant.components.repairs import RepairsFlow
+    from homeassistant.helpers import issue_registry as ir
+
+    from custom_components.robot_vacuum_map.const import DOMAIN
+    from custom_components.robot_vacuum_map.config_flow import XiaomiCloudMapExtractorFlowHandler
+    from custom_components.robot_vacuum_map.options_flow import (
+        XiaomiCloudMapExtractorOptionsFlowHandler,
     )
 
+    handle_step = FlowManager._async_handle_step
+
+    async def checked(self, flow, step_id, user_input):
+        result = await handle_step(self, flow, step_id, user_input)
+        if isinstance(flow, XiaomiCloudMapExtractorOptionsFlowHandler):
+            assert_renders(TRANSLATIONS["options"], result)
+        elif isinstance(flow, XiaomiCloudMapExtractorFlowHandler):
+            assert_renders(TRANSLATIONS["config"], result)
+        elif isinstance(flow, RepairsFlow) and flow.handler == DOMAIN:
+            issue = ir.async_get(flow.hass).async_get_issue(DOMAIN, flow.issue_id)
+            if issue is not None and result["type"] is not FlowResultType.CREATE_ENTRY:
+                fix_flow = TRANSLATIONS["issues"].get(issue.translation_key, {}).get("fix_flow")
+                assert fix_flow is not None, f"issue {issue.translation_key!r} has no fix_flow texts"
+                assert_renders(fix_flow, result)
+        return result
+
+    with patch.object(FlowManager, "_async_handle_step", checked):
+        yield
+
+
+@pytest.fixture(autouse=True)
+def issues_render() -> Generator[None]:
+    """Every Repairs issue this integration raises is translated and gets each placeholder it uses.
+
+    Issues were not checked like flow results are; a missing placeholder shows a raw `{name}` in
+    Repairs.
+    """
+    from homeassistant.helpers.issue_registry import IssueRegistry
+
+    from custom_components.robot_vacuum_map.const import DOMAIN
+
+    get_or_create = IssueRegistry.async_get_or_create
+
+    def checked(self, domain, issue_id, *args, **kwargs):
+        if domain == DOMAIN:
+            key = kwargs["translation_key"]
+            texts = TRANSLATIONS["issues"].get(key)
+            assert texts is not None, f"issue {key!r} is not translated"
+            used = [texts.get("title", ""), texts.get("description", "")]
+            for step in texts.get("fix_flow", {}).get("step", {}).values():
+                used += [step.get("title", ""), step.get("description", "")]
+            provided = set(kwargs.get("translation_placeholders") or {})
+            missing = set().union(*(_placeholders(text) for text in used)) - provided
+            assert not missing, f"issue {key!r} lacks placeholders {sorted(missing)}"
+        return get_or_create(self, domain, issue_id, *args, **kwargs)
+
+    with patch.object(IssueRegistry, "async_get_or_create", checked):
+        yield
+
+
+@pytest.fixture(autouse=True)
+def detect_blocking_calls() -> Generator[None]:
+    """Home Assistant's "Detected blocking call" check, as a running instance has it.
+
+    Only `bootstrap` turns it on, so the test harness runs without it. Here a blocking call
+    (`time.sleep`, `open`, ...) made on the event loop from the integration raises, like it
+    logs on a real installation. `tests/fake_miio.py` blocks like a LAN round trip does.
+    """
+    block_async_io.enable()
+    yield
+    for blocked in block_async_io._BLOCKED_CALLS.calls:
+        setattr(blocked.object, blocked.function, blocked.original_func)
+    block_async_io._BLOCKED_CALLS.calls.clear()
+
+
+def make_device(**overrides) -> XiaomiCloudDeviceInfo:
+    return XiaomiCloudDeviceInfo(**{**VACUUM_DEVICE, **overrides})
+
 
 @pytest.fixture
-def get_data() -> Generator[AsyncMock]:
-    """Answer every poll with an empty map instead of calling Xiaomi's cloud."""
+def cloud_connector() -> Generator[MagicMock]:
+    """The cloud connector the config flow creates, logged in with one vacuum."""
     with patch(
-        "custom_components.robot_vacuum_map.connector.XiaomiCloudMapExtractorConnector.get_data",
-        return_value=XiaomiCloudMapExtractorData(),
-    ) as get_data:
-        yield get_data
+        "custom_components.robot_vacuum_map.flow.login.XiaomiCloudConnector",
+        autospec=True,
+    ) as connector_class:
+        connector = connector_class.return_value
+        connector.login_with_credentials = AsyncMock(return_value="user_id")
+        connector.get_devices = AsyncMock(return_value=[make_device()])
+        connector.to_config = MagicMock(return_value=None)
+        yield connector
+
+
+@pytest.fixture
+def no_store() -> Generator[AsyncMock]:
+    """Skip persisting the cloud session; the flow tests do not read it back."""
+    with patch(
+        "custom_components.robot_vacuum_map.flow.vacuum.save_connector_config",
+        new=AsyncMock(),
+    ) as save:
+        yield save
+
+
+@pytest.fixture
+def map_connector() -> Generator[MagicMock]:
+    """The runtime connector used by the coordinator; returns an empty, healthy map."""
+    with patch(
+        "custom_components.robot_vacuum_map.XiaomiCloudMapExtractorConnector",
+        autospec=True,
+    ) as connector_class:
+        connector = connector_class.return_value
+        connector.get_data = AsyncMock(
+            return_value=XiaomiCloudMapExtractorData(status=XiaomiCloudMapExtractorConnectorStatus.OK)
+        )
+        connector.is_auto_updating = MagicMock(return_value=True)
+        from custom_components.robot_vacuum_map.connector.health import HealthRecorder
+
+        connector.health = HealthRecorder()
+        yield connector
+

@@ -1,189 +1,222 @@
-"""Renewing the Xiaomi cloud session with its passToken rather than signing in again."""
+"""XiaomiCloudConnector: passToken renewal, error classification and safe exceptions."""
+
+from __future__ import annotations
 
 import datetime
+import logging
 from dataclasses import asdict
-from http.cookies import SimpleCookie
-from typing import Any
-from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from custom_components.robot_vacuum_map.connector import (
-    XiaomiCloudMapExtractorConnector,
-)
 from custom_components.robot_vacuum_map.connector.utils.exceptions import (
-    FailedLoginException,
+    CaptchaRequiredException,
+    FailedConnectionException,
+    SessionExpiredException,
+    TwoFactorAuthRequiredException,
 )
 from custom_components.robot_vacuum_map.connector.xiaomi_cloud.connector import (
     XiaomiCloudConnector,
     XiaomiCloudConnectorConfig,
-    XiaomiCloudSessionData,
 )
 
-PASS_TOKEN = "p4ss-token"
-STS_URL = "https://sts.api.io.mi.com/sts?nonce=n&clientSign=c"
-RENEWAL = (
-    '&&&START&&&{"code": 0, "ssecurity": "new-ssecurity", "userId": 42,'
-    f' "cUserId": "c-42", "location": "{STS_URL}"}}'
+from .fake_xiaomi import (
+    API,
+    NEW_SSECURITY,
+    PASS_TOKEN,
+    SERVICE_LOGIN,
+    SSECURITY,
+    USER_ID,
+    FakeResponse,
+    FakeXiaomiCloud,
 )
 
 
-def response(
-    status: int = 200, text: str = "", cookies: dict[str, str] | None = None
-) -> MagicMock:
-    jar = SimpleCookie()
-    for key, value in (cookies or {}).items():
-        jar[key] = value
-    if "userId" in jar:
-        jar["userId"]["max-age"] = "2592000"
-    return MagicMock(status=status, text=AsyncMock(return_value=text), cookies=jar)
-
-
-def connector_answering(*responses: MagicMock) -> XiaomiCloudConnector:
-    """A cloud connector whose expired session keeps a passToken."""
-    connector = XiaomiCloudConnector(MagicMock())
-    connector.pass_token = PASS_TOKEN
-    cookie_jar = MagicMock()
-    cookie_jar.__iter__.side_effect = lambda: iter([])
-    connector._session_data = XiaomiCloudSessionData(
-        MagicMock(cookie_jar=cookie_jar),
-        {},
-        userId="42",
-        serviceToken="old-token",
-        ssecurity="old-ssecurity",
-        expiration=datetime.datetime.now(),
+def stored_config(**overrides) -> XiaomiCloudConnectorConfig:
+    values = dict(
+        username="user@example.com",
+        password="made-up-password",
+        server="de",
+        user_id=USER_ID,
+        c_user_id="cUser-abc",
+        service_token="old-service-token",
+        expiration=datetime.datetime.now() + datetime.timedelta(hours=6),
+        ssecurity=SSECURITY,
+        device_id="abcdef",
+        pass_token=PASS_TOKEN,
     )
-    connector._session_data.session.get = AsyncMock(side_effect=responses)
-    return connector
+    values.update(overrides)
+    return XiaomiCloudConnectorConfig(**values)
 
 
-async def test_renews_the_session_without_a_password() -> None:
-    connector = connector_answering(
-        response(text=RENEWAL, cookies={"userId": "42"}),
-        response(cookies={"serviceToken": "new-token"}),
-    )
+async def test_password_login_stores_pass_token_in_config() -> None:
+    cloud = FakeXiaomiCloud()
+    cloud.pass_token_login()
+    cloud.password_login("ok")
+    cloud.sts_issuing("token-from-password")
+    connector = XiaomiCloudConnector(cloud.session_creator, server="de")
 
-    assert await connector.login_with_pass_token()
+    await connector.login_with_credentials("user@example.com", "made-up-password")
 
-    first, second = connector._session_data.session.get.await_args_list
-    assert first.kwargs["cookies"]["passToken"] == PASS_TOKEN
-    assert second.args == (STS_URL,)
-    assert connector._session_data.serviceToken == "new-token"
-    assert connector._session_data.ssecurity == "new-ssecurity"
-    assert connector._session_data.cUserId == "c-42"
-    assert connector.is_authenticated()
+    config = connector.to_config()
+    assert config.pass_token == PASS_TOKEN
+    assert config.service_token == "token-from-password"
+
+
+async def test_config_stored_before_pass_token_existed_still_loads() -> None:
+    legacy = asdict(stored_config())
+    legacy.pop("pass_token")
+    legacy["expiration"] = legacy["expiration"].isoformat()
+
+    config = XiaomiCloudConnectorConfig.from_dict(legacy)
+
+    assert config.pass_token is None
+
+
+async def test_renew_session_uses_pass_token_without_password() -> None:
+    cloud = FakeXiaomiCloud()
+    cloud.pass_token_login()
+    cloud.password_login("ok")
+    cloud.sts_issuing("renewed-service-token")
+    connector = await XiaomiCloudConnector.from_config(stored_config(), cloud.session_creator)
+
+    assert await connector.renew_session() is True
+
+    login_call = cloud.calls(SERVICE_LOGIN)[-1]
+    assert login_call.cookies["passToken"] == PASS_TOKEN
+    assert login_call.cookies["userId"] == USER_ID
+    assert cloud.password_login_count() == 0
+    config = connector.to_config()
+    assert config.service_token == "renewed-service-token"
+    assert config.ssecurity == NEW_SSECURITY
+    assert config.expiration > datetime.datetime.now() + datetime.timedelta(days=29)
+    assert config.pass_token == PASS_TOKEN
+
+
+async def test_renew_session_returns_false_when_pass_token_rejected() -> None:
+    cloud = FakeXiaomiCloud()
+    cloud.pass_token_login(accepted=False)
+    connector = await XiaomiCloudConnector.from_config(stored_config(), cloud.session_creator)
+
+    assert await connector.renew_session() is False
+    assert connector.to_config().service_token == "old-service-token"
+
+
+async def test_renew_session_without_pass_token_does_not_call_xiaomi() -> None:
+    cloud = FakeXiaomiCloud()
+    connector = await XiaomiCloudConnector.from_config(stored_config(pass_token=None), cloud.session_creator)
+
+    assert await connector.renew_session() is False
+    assert cloud.requests == []
+
+
+async def test_renew_session_network_error_is_a_connection_failure() -> None:
+    cloud = FakeXiaomiCloud()
+
+    def timeout(_request):
+        raise TimeoutError()
+
+    cloud.on("GET", SERVICE_LOGIN, timeout)
+    connector = await XiaomiCloudConnector.from_config(stored_config(), cloud.session_creator)
+
+    with pytest.raises(FailedConnectionException):
+        await connector.renew_session()
+
+
+async def test_login_timeout_is_a_connection_failure_not_bad_credentials() -> None:
+    cloud = FakeXiaomiCloud()
+
+    def timeout(_request):
+        raise TimeoutError()
+
+    cloud.on("GET", SERVICE_LOGIN, timeout)
+    connector = XiaomiCloudConnector(cloud.session_creator, server="de")
+
+    with pytest.raises(FailedConnectionException):
+        await connector.login_with_credentials("user@example.com", "made-up-password")
+
+
+async def test_api_401_raises_session_expired() -> None:
+    cloud = FakeXiaomiCloud()
+    cloud.encrypted_api("/v2/home/get_interim_file_url", {"result": {"url": "x"}})
+    connector = await XiaomiCloudConnector.from_config(stored_config(), cloud.session_creator)
+
+    with pytest.raises(SessionExpiredException):
+        await connector.execute_api_call_encrypted(f"{API}/v2/home/get_interim_file_url", {"data": "{}"})
+
+
+async def test_api_timeout_raises_connection_failure() -> None:
+    cloud = FakeXiaomiCloud()
+
+    def timeout(_request):
+        raise TimeoutError()
+
+    cloud.on("POST", f"{API}/v2/home/get_interim_file_url", timeout)
+    connector = await XiaomiCloudConnector.from_config(stored_config(), cloud.session_creator)
+
+    with pytest.raises(FailedConnectionException):
+        await connector.execute_api_call_encrypted(f"{API}/v2/home/get_interim_file_url", {"data": "{}"})
 
 
 @pytest.mark.parametrize(
-    "responses",
-    [
-        (response(text='&&&START&&&{"code": 70016}'),),
-        (response(status=401, text="{}"),),
-        (response(text=RENEWAL), response(status=200)),
-    ],
-    ids=["refused", "unauthorized", "no serviceToken"],
+    "body",
+    ['{"code":3,"message":"auth err"}', '{"code":0,"message":"SERVICETOKEN_EXPIRED"}'],
+    ids=["auth err", "SERVICETOKEN_EXPIRED"],
 )
-async def test_leaves_the_session_alone_when_xiaomi_refuses(
-    responses: tuple[MagicMock, ...],
-) -> None:
-    connector = connector_answering(*responses)
+async def test_api_plain_auth_error_body_raises_session_expired(body: str) -> None:
+    """Xiaomi sometimes answers 200 with an unencrypted auth error instead of 401.
 
-    assert not await connector.login_with_pass_token()
+    `SERVICETOKEN_EXPIRED` with code 0 is what a token revoked server-side gets (upstream #697, #802).
+    """
+    cloud = FakeXiaomiCloud()
+    cloud.on("POST", f"{API}/v2/home/get_interim_file_url", lambda r: FakeResponse(body=body))
+    connector = await XiaomiCloudConnector.from_config(stored_config(), cloud.session_creator)
 
-    assert connector._session_data.serviceToken == "old-token"
-    assert connector._session_data.ssecurity == "old-ssecurity"
-
-
-async def test_asks_nothing_without_a_passToken() -> None:
-    connector = connector_answering()
-    connector.pass_token = None
-
-    assert not await connector.login_with_pass_token()
-
-    connector._session_data.session.get.assert_not_awaited()
+    with pytest.raises(SessionExpiredException):
+        await connector.execute_api_call_encrypted(f"{API}/v2/home/get_interim_file_url", {"data": "{}"})
 
 
-async def test_keeps_the_passToken_with_the_stored_session() -> None:
-    connector = connector_answering()
+async def test_captcha_exception_never_renders_image_bytes() -> None:
+    cloud = FakeXiaomiCloud()
+    cloud.pass_token_login(accepted=False)
+    cloud.password_login("captcha")
+    connector = XiaomiCloudConnector(cloud.session_creator, server="de")
 
-    stored = asdict(connector.to_config())
-    stored["expiration"] = stored["expiration"].isoformat()
-    restored = await XiaomiCloudConnector.from_config(
-        XiaomiCloudConnectorConfig.from_dict(stored), MagicMock()
-    )
+    with pytest.raises(CaptchaRequiredException) as info:
+        await connector.login_with_credentials("user@example.com", "made-up-password")
 
-    assert restored.pass_token == PASS_TOKEN
-    assert PASS_TOKEN not in repr(connector.to_config())
-
-
-def test_loads_a_session_stored_before_the_passToken_was_kept() -> None:
-    stored = asdict(connector_answering().to_config())
-    stored.pop("pass_token")
-    stored["expiration"] = stored["expiration"].isoformat()
-
-    assert XiaomiCloudConnectorConfig.from_dict(stored).pass_token is None
+    assert info.value.image_data.startswith(b"\xff\xd8")
+    for rendered in (str(info.value), repr(info.value)):
+        assert "\\x" not in rendered
+        assert "JFIF" not in rendered
+    assert "captcha" in str(info.value).lower()
 
 
-def with_cloud(renews: bool, **config: Any) -> XiaomiCloudMapExtractorConnector:
-    """A connector whose session has expired, set up to download a map."""
-    saver = AsyncMock()
-    connector = XiaomiCloudMapExtractorConnector(
-        MagicMock(), MagicMock(**config), None, saver
-    )
-    connector._cloud_connector = MagicMock(
-        is_authenticated=MagicMock(return_value=False),
-        login_with_pass_token=AsyncMock(return_value=renews),
-        login_with_credentials=AsyncMock(),
-    )
-    connector._status = MagicMock()
-    connector._vacuum_connector = MagicMock(
-        get_map=AsyncMock(return_value=(MagicMock(), b"map"))
-    )
-    connector._draw = AsyncMock()
-    return connector
+async def test_two_factor_exception_message_carries_the_link_but_no_headers(caplog) -> None:
+    cloud = FakeXiaomiCloud()
+    cloud.pass_token_login(accepted=False)
+    cloud.password_login("two_factor")
+    connector = XiaomiCloudConnector(cloud.session_creator, server="de")
+
+    with caplog.at_level(logging.DEBUG), pytest.raises(TwoFactorAuthRequiredException) as info:
+        await connector.login_with_credentials("user@example.com", "made-up-password")
+
+    assert "identity/authStart" in info.value.url
+    assert "User-Agent" not in str(info.value)
+    assert "User-Agent" not in repr(info.value)
 
 
-async def test_renews_an_expired_session_before_signing_in_again() -> None:
-    connector = with_cloud(renews=True)
+async def test_debug_log_does_not_contain_session_secrets(caplog) -> None:
+    cloud = FakeXiaomiCloud()
+    cloud.pass_token_login()
+    cloud.password_login("ok")
+    cloud.sts_issuing("renewed-service-token")
+    connector = await XiaomiCloudConnector.from_config(stored_config(), cloud.session_creator)
 
-    await connector._update()
+    with caplog.at_level(logging.DEBUG):
+        connector.is_authenticated()
+        await connector.renew_session()
 
-    connector._cloud_connector.login_with_credentials.assert_not_awaited()
-    connector._session_saver.assert_awaited_once_with(
-        connector._cloud_connector.to_config()
-    )
-
-
-async def test_signs_in_again_and_keeps_the_session_when_renewing_fails() -> None:
-    connector = with_cloud(renews=False, username="user", password="password")
-    connector._cloud_connector.is_authenticated.side_effect = [False, True]
-
-    await connector._update()
-
-    connector._cloud_connector.login_with_credentials.assert_awaited_once_with(
-        "user", "password"
-    )
-    connector._session_saver.assert_awaited_once()
-
-
-async def test_asks_for_reauthentication_when_neither_works() -> None:
-    connector = with_cloud(renews=False, username=None, password=None)
-
-    with pytest.raises(FailedLoginException):
-        await connector._update()
-
-    connector._session_saver.assert_not_awaited()
-
-
-async def test_renews_once_when_the_cloud_turns_a_valid_token_down() -> None:
-    connector = with_cloud(renews=True)
-    connector._cloud_connector.is_authenticated.return_value = True
-    connector._vacuum_connector.get_map.side_effect = [
-        FailedLoginException(),
-        (MagicMock(), b"map"),
-    ]
-
-    await connector._update()
-
-    assert connector._vacuum_connector.get_map.await_count == 2
-    connector._cloud_connector.login_with_pass_token.assert_awaited_once()
+    assert "renewed-service-token" not in caplog.text
+    assert "old-service-token" not in caplog.text
+    assert PASS_TOKEN not in caplog.text
+    assert NEW_SSECURITY not in caplog.text

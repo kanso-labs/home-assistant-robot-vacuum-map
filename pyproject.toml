@@ -69,15 +69,68 @@ testpaths = ["tests"]
 branch = true
 source = ["custom_components/robot_vacuum_map"]
 
+# Better Xiaomi Cloud Map Extractor's settings, which this repository follows as
+# its upstream. It does not run `ruff format`, so neither does this repository:
+# reformatting its files would make every later sync from it conflict. Only the
+# lint rules below are checked, Home Assistant Core's correctness, async,
+# logging and security subset.
 [tool.ruff]
+line-length = 120
 target-version = "py314"
 
+[tool.ruff.lint]
+ignore = [
+  "B904", # raise ... from err inside except: upstream style
+]
+select = [
+  "F", # pyflakes
+  "E9", # syntax/runtime errors
+  "B", # flake8-bugbear
+  "ASYNC", # flake8-async
+  "PLE", # pylint errors
+  "G", # flake8-logging-format
+  "LOG", # flake8-logging
+  "PIE", # flake8-pie
+  "RUF012", # mutable class attributes
+  "RUF021", # parenthesize chained and/or
+  "RUF100", # unused noqa directives
+  "SIM105", # contextlib.suppress
+  "TRY201", # bare raise
+  "TRY400", # logging.exception inside except
+  "T100", # debugger breakpoints
+  "T20", # print statements
+  "UP006", # PEP 585 generic types
+  "UP035", # deprecated typing imports
+  "UP041", # builtin TimeoutError
+  "UP045", # PEP 604 Optional
+  "DTZ003", # datetime.utcnow()
+  "DTZ004", # datetime.utcfromtimestamp()
+  "DTZ011", # date.today()
+  # Home Assistant Core's Bandit security subset, and silent try-except-pass.
+  "S102",
+  "S103",
+  "S107",
+  "S108",
+  "S110",
+  "S301",
+  "S306",
+  "S307",
+  "S313",
+  "S314",
+  "S315",
+  "S316",
+  "S317",
+  "S318",
+  "S319",
+  "S601",
+  "S602",
+  "S604",
+  "S608",
+  "S609",
+]
+
 [tool.ruff.lint.per-file-ignores]
-# Upstream's connector catches whatever a cloud or device call raises and logs
-# it, and keeps naive local timestamps that it only ever compares with each
-# other. Both are deliberate there, so the rules against them are waived for the
-# connector rather than its error handling being rewritten to satisfy them.
-"custom_components/robot_vacuum_map/connector/**" = ["BLE001", "DTZ005", "S110"]
+"tests/*" = ["S107"]
 
 [tool.uv]
 default-groups = ["lint", "test"]

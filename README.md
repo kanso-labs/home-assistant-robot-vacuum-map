@@ -118,13 +118,12 @@ pins on the path.
 
 ### The commands CI runs
 
-CI runs these four on every pull request, and each runs the same locally:
+CI runs these three on every pull request, and each runs the same locally:
 
 ```shell
-uv run ruff format --check  # Python formatting
-uv run ruff check           # Python lint
-uv run pytest               # the tests, against pyproject.toml's Home Assistant
-npx prettier --check .      # YAML, JSON and Markdown
+uv run ruff check       # Python lint; nothing formats the Python (AGENTS.md)
+uv run pytest           # the tests, against pyproject.toml's Home Assistant
+npx prettier --check .  # YAML, JSON and Markdown
 ```
 
 CI also validates the integration with hassfest and HACS, and lints the
