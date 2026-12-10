@@ -7,22 +7,24 @@ Guidance for coding agents working in this repository.
 A Home Assistant custom integration, installed through HACS, that draws a live
 map of a robot vacuum from Xiaomi's cloud. Its domain is `robot_vacuum_map`.
 
-It is a copy of Piotr Machowski's
+It is built on Bartek Igielski's
+[Better Xiaomi Cloud Map Extractor](https://github.com/Igloczek/better-xiaomi-cloud-map-extractor),
+a hard fork of Piotr Machowski's
 [Xiaomi Cloud Map Extractor](https://github.com/PiotrMachowski/Home-Assistant-custom-components-Xiaomi-Cloud-Map-Extractor),
-made kanso-labs' own so that the Xiaomi Robot Vacuum S20+
-(`xiaomi.vacuum.b108gl`) is drawn live. `main` begins at upstream's
-v3.0.0-alpha-24, `688fe3e` on its `dev_extracted_libraries` branch, with
-upstream's history below it. Everything after that commit is this repository's;
-see Upstream.
+and made kanso-labs' own so that the Xiaomi Robot Vacuum S20+
+(`xiaomi.vacuum.b108gl`) is drawn live. Its integration is Better's, renamed,
+with the differences [`FORK.md`](./FORK.md) lists. `main` begins at Piotr
+Machowski's v3.0.0-alpha-24, `688fe3e` on its `dev_extracted_libraries` branch,
+the commit Better starts from too, with that history below it; see Upstream.
 
-| Path                                            | What it is                                                                   |
-| ----------------------------------------------- | ---------------------------------------------------------------------------- |
-| `custom_components/robot_vacuum_map/`           | The integration: config and options flows, coordinator, entities             |
-| `custom_components/robot_vacuum_map/connector/` | Upstream's cloud connector, and one vacuum class per map API                 |
-| `custom_components/robot_vacuum_map/brand/`     | The icon and logo, which Home Assistant 2026.3 and later serves from here    |
-| `tests/`                                        | pytest, through Home Assistant's own `pytest-homeassistant`                  |
-| `blueprints/`                                   | Upstream's automations, written for v2's YAML camera and not re-tested on v3 |
-| `images/`                                       | What `README.md` shows                                                       |
+| Path                                            | What it is                                                                 |
+| ----------------------------------------------- | -------------------------------------------------------------------------- |
+| `custom_components/robot_vacuum_map/`           | The integration: config and options flows, coordinator, entities           |
+| `custom_components/robot_vacuum_map/connector/` | Better's cloud connector, and one vacuum class per map API                 |
+| `custom_components/robot_vacuum_map/brand/`     | The icon and logo, which Home Assistant 2026.3 and later serves from here  |
+| `tests/`                                        | pytest, through Home Assistant's own `pytest-homeassistant`                |
+| `blueprints/`                                   | Piotr Machowski's automations, written for v2's YAML camera, not re-tested |
+| `images/`                                       | What `README.md` shows                                                     |
 
 The blueprints stay because users import them by URL, but nothing here links
 them, and they drive the camera the way v2 did rather than through v3's **Update
@@ -92,11 +94,11 @@ first, then every copy.
 - **`manifest.json` keeps `domain` and `name` first**, because hassfest requires
   it, as `package.json` keeps `name` and `version` first. The other keys are
   ordered by name.
-- **The blueprints keep upstream's order**, because it carries meaning there:
-  Home Assistant shows a blueprint's inputs in the order they are written, and
-  each of its `variables` can read only those above it. `icons.json` and
-  `translations/en.json` carry none, since Home Assistant looks every string up
-  by key, so they are ordered by name.
+- **The blueprints keep Piotr Machowski's order**, because it carries meaning
+  there: Home Assistant shows a blueprint's inputs in the order they are
+  written, and each of its `variables` can read only those above it.
+  `icons.json` and `translations/en.json` carry none, since Home Assistant looks
+  every string up by key, so they are ordered by name.
 - **A requirement Home Assistant already pins is not pinned in
   `manifest.json`.** Home Assistant installs an integration's requirements under
   its own package constraints, so a second pin would conflict with Home
@@ -139,8 +141,8 @@ one.
   action or a formatter cut a release that HACS then offers as an update
   changing nothing. The bumps that do change an installed integration, to
   `manifest.json`'s requirements, are typed `fix` by `.github/renovate.json`.
-- **`bootstrap-sha` is `688fe3e`**, the last upstream commit, so no changelog
-  lists upstream's history.
+- **`bootstrap-sha` is `688fe3e`**, Piotr Machowski's last commit before this
+  repository's, so no changelog lists his history.
 - **`initial-version` is `0.1.0`.** `bump-minor-pre-major` only governs bumps
   from an earlier release. With no release yet, release-please would have
   started at 1.0.0.
@@ -204,33 +206,34 @@ ignores them, and the pins move by hand with the Home Assistant bump.
 ## Upstream
 
 Upstream is
-[PiotrMachowski/Home-Assistant-custom-components-Xiaomi-Cloud-Map-Extractor](https://github.com/PiotrMachowski/Home-Assistant-custom-components-Xiaomi-Cloud-Map-Extractor).
-Its v3 integration lives on `dev_extracted_libraries`, not `master`. None of
-upstream's tags came across: this repository's first tag is its own `v0.1.0`.
+[Better Xiaomi Cloud Map Extractor](https://github.com/Igloczek/better-xiaomi-cloud-map-extractor),
+on its `master` branch, which the `better` remote names. The integration was
+rebased on Better 1.0.20, `57e7ed8`, after 0.13.8, and changes come in from it
+by cherry-pick. [`FORK.md`](./FORK.md) is the reference for both: the
+differences from Better that are deliberate, the last Better commit synced, and
+the procedure, step by step.
 
-**A change from upstream is ported, not merged.** The integration's directory
-and domain were renamed, and ruff reformatted every file, so a cherry-pick of an
-upstream commit rarely applies. Bring one in like this:
+**Keep Better's files as Better has them.** A sync stays a cherry-pick only
+while they differ from Better's by the rename alone, and by the differences
+`FORK.md` lists. Put a change of this repository's own in a module of its own
+where Better's code has a hook for it, as `vacuum_xiaomi_extended.py` does, and
+add any edit to a Better file to `FORK.md`'s table in the same pull request.
 
-1. Fetch upstream into a ref of its own, and list what it has that `main` does
-   not. An open upstream pull request comes the same way, from
-   `refs/pull/<number>/head`.
+Piotr Machowski's
+[Xiaomi Cloud Map Extractor](https://github.com/PiotrMachowski/Home-Assistant-custom-components-Xiaomi-Cloud-Map-Extractor)
+reaches this repository through Better. A change Better has not taken is ported
+by hand, from its `dev_extracted_libraries` branch or from
+`refs/pull/<number>/head` for an open pull request, with a test that fails
+without it. None of its tags came across: this repository's first tag is its own
+`v0.1.0`.
 
-   ```shell
-   git fetch https://github.com/PiotrMachowski/Home-Assistant-custom-components-Xiaomi-Cloud-Map-Extractor.git \
-     dev_extracted_libraries:refs/upstream/dev_extracted_libraries
-   git log --oneline 688fe3e..refs/upstream/dev_extracted_libraries
-   ```
+Credit the author of anything ported, from either, with a `Co-authored-by:`
+trailer. The squash merge keeps only the pull request title, so make sure the
+trailer is still in the merge box when the pull request merges.
 
-2. Make the change by hand under `custom_components/robot_vacuum_map/`, in the
-   style of the file around it, and add a test that fails without it.
-3. Credit its author with a `Co-authored-by:` trailer. The squash merge keeps
-   only the pull request title, so make sure the trailer is still in the merge
-   box when the pull request merges.
-
-What this repository proves on hardware goes back upstream as a comment on the
-upstream pull request it came from, and only on the account owner's go-ahead,
-since the comment is public.
+What this repository proves on hardware goes back to Better as a pull request,
+or to Piotr Machowski's repository as a comment on the pull request it came
+from, and only on the account owner's go-ahead, since either is public.
 
 ## Commits and pull requests
 
@@ -267,8 +270,11 @@ checks every image. Remove the ignore at the first HACS release that carries the
 local check.
 
 **`LICENSE.md` is not the organization's byte-identical copy.** MIT requires
-keeping upstream's copyright notice, so this one carries Piotr Machowski's line
-above Kanso Labs'. Neither formatter touches it, as with every other copy.
+keeping the copyright notices of the work this copies, so this one carries Piotr
+Machowski's line and Bartek Igielski's, for Better, above Kanso Labs'. Better's
+own licence carries Piotr Machowski's line alone; Bartek Igielski's is this
+repository's credit for Better's code. Neither formatter touches the file, as
+with every other copy.
 
 **Prettier formats `manifest.json` with its `json-stringify` parser.**
 release-please rewrites the file with `JSON.stringify`, which puts every array
