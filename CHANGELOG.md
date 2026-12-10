@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.14.0](https://github.com/kanso-labs/home-assistant-robot-vacuum-map/compare/v0.13.8...v0.14.0) (2026-12-10)
+
+
+### Features
+
+* rebase the integration on Better Xiaomi Cloud Map Extractor 1.0.20 ([#273](https://github.com/kanso-labs/home-assistant-robot-vacuum-map/issues/273)) ([55b6d08](https://github.com/kanso-labs/home-assistant-robot-vacuum-map/commit/55b6d08f2dbf49abbfe2b00bdb6f8241c0d0ebb0))
+
+
+### Bug Fixes
+
+* sync Better Xiaomi Cloud Map Extractor up to c848e9d ([#279](https://github.com/kanso-labs/home-assistant-robot-vacuum-map/issues/279)) ([b370df8](https://github.com/kanso-labs/home-assistant-robot-vacuum-map/commit/b370df87d67a9fe64a5ed23727c6cd994b11c485))
+* **xiaomi:** keep the b108gl's own drawing on top of Better ([#275](https://github.com/kanso-labs/home-assistant-robot-vacuum-map/issues/275)) ([b8ba81b](https://github.com/kanso-labs/home-assistant-robot-vacuum-map/commit/b8ba81badc55644ad8e12e0d69c74b66b4fc9c9c))
+
 ## [0.13.8](https://github.com/kanso-labs/home-assistant-robot-vacuum-map/compare/v0.13.7...v0.13.8) (2026-12-08)
 
 
