@@ -344,3 +344,12 @@ Moving or renaming `utils.py` raises the alerts again under new numbers. Both
 renames did, and closed #1 to #8 as fixed although nothing had changed. The pull
 request that moves the file passes CodeQL all the same, since a rename adds no
 new code; the alerts appear once it merges. Dismiss them the same way.
+
+The rebase on Better raised six more of the same kind, dismissed as "Won't fix"
+as well. #15 and #16 are `py/weak-cryptographic-algorithm` on AES-ECB in
+`vacuum_ijai.py`, which is how iJai vacuums encrypt their maps. #13 and #14 are
+the same rule in `tests/ijai_map.py`, which builds synthetic iJai maps that way.
+#17 and #18 are `py/weak-sensitive-data-hashing` in `tests/fake_xiaomi.py` and
+`tests/log_secrets.py`, which hash a test password with MD5 as Xiaomi's login
+does. A sync from Better that moves these files raises them again; dismiss them
+the same way.
