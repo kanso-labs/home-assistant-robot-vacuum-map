@@ -142,11 +142,6 @@ class BaseXiaomiCloudVacuum(ABC):
         """
         return None
 
-    @property
-    @abstractmethod
-    def map_archive_extension(self: Self) -> str:
-        pass
-
     async def should_update_map(self: Self) -> bool | None:
         """Whether the vacuum may have a new map: True while it moves, False while it is idle.
 
@@ -180,7 +175,7 @@ class BaseXiaomiCloudVacuum(ABC):
             raise
         except Exception as err:
             self._record_health("map_parse", "failed", "parse_failed", {"error_type": type(err).__name__})
-            _LOGGER.debug("Failed to read the %s map: %r", self.model, err)
+            _LOGGER.debug("Failed to read the %s map (%s)", self.model, type(err).__name__)
             raise FailedMapParseException() from err
 
     @abstractmethod
@@ -266,7 +261,7 @@ class BaseXiaomiCloudVacuum(ABC):
                 else:
                     reason, detail = self._download_failure()
                     self._record_health("map_download", "failed", reason, detail)
-                _LOGGER.error("FailedMapDownloadException")
+                _LOGGER.debug("FailedMapDownloadException")
                 raise FailedMapDownloadException()
             self._record_health("map_download", "ok", "ok", {"http_status": 200, "bytes": len(raw_map_data)})
             _LOGGER.debug("Downloaded raw map: \"%d\".", len(raw_map_data))

@@ -37,6 +37,7 @@ from custom_components.robot_vacuum_map.connector.utils.exceptions import (
     SessionExpiredException,
     TwoFactorAuthRequiredException,
     UnexpectedResponseError,
+    VacuumUnreachableException,
     VerificationIncompleteException,
 )
 from custom_components.robot_vacuum_map.connector.xiaomi_cloud.connector import XiaomiCloudConnector
@@ -112,7 +113,7 @@ async def _to_captcha(hass: HomeAssistant, connector: MagicMock) -> dict:
 
 
 async def _to_two_factor(hass: HomeAssistant, connector: MagicMock) -> dict:
-    connector.login_with_credentials.side_effect = TwoFactorAuthRequiredException("https://2fa", {}, "context")
+    connector.login_with_credentials.side_effect = TwoFactorAuthRequiredException("https://2fa", "context")
     result = await _submit_credentials(hass, await _start(hass))
     assert result["step_id"] == "auth_two_factor"
     return result
@@ -302,6 +303,8 @@ COORDINATOR_ERRORS = {
     "raw timeout": (TimeoutError(), UpdateFailed, "cloud_unavailable"),
     "raw connection error": (ClientConnectionError(), UpdateFailed, "cloud_unavailable"),
     "vacuum unreachable (python-miio)": (DeviceException("timeout"), UpdateFailed, "vacuum_unreachable"),
+    "vacuum unreachable on the LAN and the cloud": (
+        VacuumUnreachableException("DeviceException"), UpdateFailed, "vacuum_unreachable"),
     "unexpected answer": (KeyError("result"), UpdateFailed, "unexpected_error"),
     "invalid device token": (InvalidDeviceTokenException(), UpdateFailed, "vacuum_token_refused"),
     "vacuum not in region": (DeviceNotFoundException(), UpdateFailed, "vacuum_not_in_region"),

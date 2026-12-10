@@ -124,12 +124,6 @@ class DreameCloudVacuum(BaseXiaomiCloudVacuumV2):
         return VacuumApi.DREAME
 
     @property
-    def map_archive_extension(self: Self) -> str:
-        if has_known_iv(self.model):
-            return "enc.b64"
-        return "b64"
-
-    @property
     def map_data_parser(self: Self) -> DreameMapDataParser:
         return self._dreame_map_data_parser
 
@@ -162,7 +156,7 @@ class DreameCloudVacuum(BaseXiaomiCloudVacuumV2):
                 "unpack_failed",
                 {"iv_source": self._iv_source(), "looks_encrypted": False, "error_type": type(err).__name__},
             )
-            _LOGGER.debug("Failed to unpack the map: %r", err)
+            _LOGGER.debug("Failed to unpack the map (%s)", type(err).__name__)
             raise FailedMapParseException() from err
         try:
             return self.map_data_parser.parse(decoded_map)
@@ -173,7 +167,7 @@ class DreameCloudVacuum(BaseXiaomiCloudVacuumV2):
                 "parse_failed",
                 {"iv_source": self._iv_source(), "error_type": type(err).__name__},
             )
-            _LOGGER.debug("Failed to parse the map: %r", err)
+            _LOGGER.debug("Failed to parse the map (%s)", type(err).__name__)
             raise FailedMapParseException() from err
 
     async def get_map_name(self: Self) -> str | None:
@@ -208,8 +202,18 @@ class DreameCloudVacuum(BaseXiaomiCloudVacuumV2):
                 )
                 return None
 
-            _map_name = _key.split(",")
-            map_name = _map_name[0].split("/")[2]
+            # "<a>/<b>/<map name>,<key>"; any other shape is no usable map name.
+            _map_name = _key.split(",") if isinstance(_key, str) else []
+            path = _map_name[0].split("/") if _map_name else []
+            if len(_map_name) < 2 or len(path) < 3:
+                self._record_health(
+                    "map_name",
+                    "failed",
+                    "unexpected_map_key",
+                    {"mode": "action_6_1", "parts": len(_map_name), "path_parts": len(path)},
+                )
+                return None
+            map_name = path[2]
             self._enc_key = _map_name[1]
             self._robot_stamp = 0
             self._record_health("map_name", "ok", "ok", {"mode": "action_6_1"})

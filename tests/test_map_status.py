@@ -26,7 +26,7 @@ from custom_components.robot_vacuum_map.connector.utils.exceptions import (
 )
 from custom_components.robot_vacuum_map.connector.xiaomi_cloud.connector import XiaomiCloudConnector
 
-TWO_FACTOR = TwoFactorAuthRequiredException("https://account.xiaomi.com/verify", {}, "context")
+TWO_FACTOR = TwoFactorAuthRequiredException("https://account.xiaomi.com/verify", "context")
 
 FAILURES = {
     "device not found": (DeviceNotFoundException(), Status.DEVICE_NOT_FOUND, True),

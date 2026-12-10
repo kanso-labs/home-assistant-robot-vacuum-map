@@ -4,22 +4,21 @@ from __future__ import annotations
 
 from unittest.mock import AsyncMock, MagicMock
 
-import pytest
-
-from custom_components.robot_vacuum_map.connector.utils.exceptions import FailedConnectionException
 from custom_components.robot_vacuum_map.connector.xiaomi_cloud.connector import XiaomiCloudConnector
 
 
-@pytest.mark.parametrize(
-    "error", [TimeoutError(), FailedConnectionException(OSError("reset"))], ids=lambda error: type(error).__name__
-)
-async def test_home_device_list_failure_skips_that_home(error: Exception) -> None:
-    """A home whose device list cannot be fetched yields no devices instead of crashing discovery.
-
-    Upstream wrote `except FailedConnectionException | TimeoutError`, which Python rejects with
-    TypeError the moment an exception reaches it, so one slow home aborted the whole config flow.
-    """
+async def test_device_row_without_a_model_or_name_does_not_break_the_list() -> None:
+    """Xiaomi lists every device of the account, not only vacuums; one odd row must not end discovery."""
     connector = XiaomiCloudConnector(MagicMock())
-    connector.execute_api_call_encrypted = AsyncMock(side_effect=error)
+    connector.execute_api_call_encrypted = AsyncMock(return_value={"result": {"device_info": [
+        {"did": "1", "name": "Plug"},
+        {"did": "2", "model": "viomi.vacuum.v8"},
+        {"name": "No id"},
+        {"did": "3", "name": "Vacuum", "model": "viomi.vacuum.v8"},
+    ]}})
 
-    assert await connector._get_devices_from_home("de", 1, 2) == []
+    devices = await connector._get_devices_from_home("de", 1, 2)
+
+    assert [(d.device_id, d.name, d.model) for d in devices] == [
+        ("1", "Plug", ""), ("2", "2", "viomi.vacuum.v8"), ("3", "Vacuum", "viomi.vacuum.v8"),
+    ]

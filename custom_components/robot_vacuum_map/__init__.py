@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from enum import Enum
 from typing import Any
 
 from aiohttp import ClientSession
@@ -20,6 +21,7 @@ from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers.aiohttp_client import async_create_clientsession
+from homeassistant.helpers.device_registry import format_mac
 from vacuum_map_parser_base.config.color import ColorsPalette, SupportedColor
 from vacuum_map_parser_base.config.drawable import Drawable
 from vacuum_map_parser_base.config.image_config import ImageConfig, TrimConfig
@@ -50,7 +52,7 @@ from .const import (
 )
 from .coordinator import XiaomiCloudMapExtractorDataUpdateCoordinator
 from .issues import async_check_format_upgrade, async_clear_entry_state, async_warn_unknown_format, issue_ids
-from .store import restore_connector_config, save_connector_config
+from .store import remove_connector_config, restore_connector_config, save_connector_config
 from .types import XiaomiCloudMapExtractorConfigEntry, XiaomiCloudMapExtractorRuntimeData
 from .unique_id import async_fill_unique_id
 from .xiaomi_home import XiaomiHomeProperties, xiaomi_home_device_id
@@ -101,7 +103,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: XiaomiCloudMapExtractorC
     def session_creator() -> ClientSession:
         return async_create_clientsession(hass)
 
-    connector_config = await restore_connector_config(hass, xcme_configuration.mac)
+    unreadable_session: list[str] = []
+    connector_config = await restore_connector_config(hass, xcme_configuration.mac, unreadable_session.append)
 
     async def session_saver(config: XiaomiCloudConnectorConfig) -> None:
         # Renewed sessions and background logins must survive a restart, otherwise every restart
@@ -111,6 +114,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: XiaomiCloudMapExtractorC
     xcme_connector = XiaomiCloudMapExtractorConnector(
         session_creator, xcme_configuration, connector_config, session_saver
     )
+    for error_type in unreadable_session:
+        xcme_connector.health.record(
+            "cloud_session", "degraded", "stored_session_unreadable", {"error_type": error_type}
+        )
     xcme_update_coordinator = XiaomiCloudMapExtractorDataUpdateCoordinator(hass, xcme_connector, entry)
     # Set before the first refresh so a reauth flow started by it can read why it was started.
     entry.runtime_data = XiaomiCloudMapExtractorRuntimeData(xcme_update_coordinator, via_device_id)
@@ -133,6 +140,14 @@ async def async_remove_entry(hass: HomeAssistant, entry: XiaomiCloudMapExtractor
     async_clear_entry_state(hass, entry.entry_id)
     for issue_id in issue_ids(entry.entry_id):
         ir.async_delete_issue(hass, DOMAIN, issue_id)
+    mac = entry.data.get(CONF_MAC)
+    if mac and not any(
+        other.data.get(CONF_MAC) and format_mac(other.data[CONF_MAC]) == format_mac(mac)
+        for other in hass.config_entries.async_entries(DOMAIN)
+        if other.entry_id != entry.entry_id
+    ):
+        # The stored session holds the password and session tokens; it must not outlive the entry.
+        await remove_connector_config(hass, mac)
 
 
 async def async_reload_entry(hass: HomeAssistant, entry: XiaomiCloudMapExtractorConfigEntry) -> None:
@@ -161,11 +176,27 @@ def to_configuration(entry: XiaomiCloudMapExtractorConfigEntry) -> XiaomiCloudMa
     image_config = ImageConfig(scale, rotate, TrimConfig(trim_left, trim_right, trim_top, trim_bottom))
     fit_to_explored = entry.options[CONF_IMAGE_CONFIG].get(CONF_IMAGE_CONFIG_FIT_TO_EXPLORED, False)
 
-    colors = ColorsPalette({SupportedColor(k): tuple(v) for k, v in entry.options[CONF_COLORS].items()},
-                           {k: tuple(v) for k, v in entry.options[CONF_ROOM_COLORS].items()})
-
-    drawables = [Drawable(e) for e in entry.options[CONF_DRAWABLES]]
-    sizes = Sizes({Size(k): v for k, v in entry.options[CONF_SIZES].items()})
+    # Options written by a newer parser or another fork may name keys the installed parser doesn't
+    # know: they are skipped with one warning instead of failing setup.
+    unknown: list[str] = []
+    colors = ColorsPalette(
+        {color: tuple(v) for k, v in entry.options[CONF_COLORS].items()
+         if (color := _known(SupportedColor, k, unknown)) is not None},
+        {k: tuple(v) for k, v in entry.options[CONF_ROOM_COLORS].items()},
+    )
+    drawables = [
+        drawable for e in entry.options[CONF_DRAWABLES]
+        if (drawable := _known(Drawable, e, unknown)) is not None
+    ]
+    sizes = Sizes({
+        size: v for k, v in entry.options[CONF_SIZES].items()
+        if (size := _known(Size, k, unknown)) is not None
+    })
+    if unknown:
+        _LOGGER.warning(
+            "Skipping map options this version doesn't know (%s); open the options to save them again",
+            ", ".join(sorted(unknown)),
+        )
     texts = []
 
     config = XiaomiCloudMapExtractorConnectorConfiguration(
@@ -186,3 +217,11 @@ def to_configuration(entry: XiaomiCloudMapExtractorConfigEntry) -> XiaomiCloudMa
         fit_to_explored,
     )
     return config
+
+
+def _known[E: Enum](kind: type[E], value: Any, unknown: list[str]) -> E | None:
+    try:
+        return kind(value)
+    except ValueError:
+        unknown.append(str(value))
+        return None
