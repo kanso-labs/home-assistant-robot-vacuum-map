@@ -1,82 +1,179 @@
 import logging
+from dataclasses import dataclass
 from typing import Self
 
-from homeassistant.core import Event, EventStateChangedData, HomeAssistant, callback
-from homeassistant.exceptions import ConfigEntryAuthFailed
+from miio import DeviceException
+
+from aiohttp import ClientError
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import ConfigEntryAuthFailed, HomeAssistantError
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from .connector import XiaomiCloudMapExtractorConnector
-from .connector.model import XiaomiCloudMapExtractorData
+from .connector.model import (
+    XiaomiCloudMapExtractorConnectorStatus,
+    XiaomiCloudMapExtractorData,
+)
 from .connector.utils.exceptions import (
+    XiaomiCloudMapExtractorException,
+    FailedLoginException,
+    TwoFactorAuthRequiredException,
+    InvalidDeviceTokenException,
+    InvalidCredentialsException,
     CaptchaRequiredException,
     DeviceNotFoundException,
-    FailedLoginException,
-    InvalidCredentialsException,
-    InvalidDeviceTokenException,
-    TwoFactorAuthRequiredException,
-    XiaomiCloudMapExtractorException,
+    FailedConnectionException,
+    FailedMapDownloadException,
+    FailedMapParseException,
+    MapNotUploadedException,
+    MapSavingDisabledException,
+    EncryptedMapUnsupportedException,
+    RetryLaterException,
 )
-from .const import DEFAULT_UPDATE_INTERVAL, DOMAIN
+from .const import DOMAIN, DEFAULT_UPDATE_INTERVAL
+from .issues import async_check_map_format, async_report_update
 
 _LOGGER = logging.getLogger(__name__)
 
 
-class XiaomiCloudMapExtractorDataUpdateCoordinator(
-    DataUpdateCoordinator[XiaomiCloudMapExtractorData]
-):
+@dataclass(frozen=True)
+class AuthIssue:
+    """Why the background update needs the user; the reauth flow reads it to explain what happened."""
+    reason: str
+    verification_url: str | None = None
+
+
+def auth_issue_for(err: XiaomiCloudMapExtractorException) -> AuthIssue:
+    if isinstance(err, CaptchaRequiredException):
+        return AuthIssue("captcha_required")
+    if isinstance(err, TwoFactorAuthRequiredException):
+        return AuthIssue("verification_required", err.url)
+    if isinstance(err, InvalidCredentialsException):
+        return AuthIssue("invalid_credentials")
+    if isinstance(err, (DeviceNotFoundException, InvalidDeviceTokenException)):
+        return AuthIssue("device_not_found")
+    return AuthIssue("session_expired")
+
+
+def update_failure_key(err: Exception) -> str:
+    """Why a map update failed, as a translated message (`exceptions` in translations/en.json)."""
+    if isinstance(err, RetryLaterException):
+        return "login_retry_later"
+    if isinstance(err, DeviceNotFoundException):
+        return "vacuum_not_in_region"
+    if isinstance(err, InvalidDeviceTokenException) or (
+            isinstance(err, FailedConnectionException) and isinstance(err.base_exception, DeviceException)):
+        return "vacuum_token_refused"
+    if isinstance(err, (FailedConnectionException, ClientError, TimeoutError)):
+        return "cloud_unavailable"
+    if isinstance(err, MapNotUploadedException):
+        return "map_not_uploaded"
+    if isinstance(err, FailedMapDownloadException):
+        return "map_download_failed"
+    if isinstance(err, MapSavingDisabledException):
+        return "map_saving_disabled"
+    if isinstance(err, EncryptedMapUnsupportedException):
+        return "map_encrypted"
+    if isinstance(err, FailedMapParseException):
+        return "map_parse_failed"
+    if isinstance(err, DeviceException):
+        return "vacuum_unreachable"
+    _LOGGER.error("Unexpected error while updating the map", exc_info=err)
+    return "unexpected_error"
+
+
+_STATUS_FAILURE_KEYS: dict[XiaomiCloudMapExtractorConnectorStatus, str] = {
+    XiaomiCloudMapExtractorConnectorStatus.FAILED_MAP_DOWNLOAD: "map_download_failed",
+    XiaomiCloudMapExtractorConnectorStatus.FAILED_MAP_PARSING: "map_parse_failed",
+    XiaomiCloudMapExtractorConnectorStatus.MAP_SAVING_DISABLED: "map_saving_disabled",
+    XiaomiCloudMapExtractorConnectorStatus.MAP_ENCRYPTED: "map_encrypted",
+}
+
+
+def status_failure_key(data: XiaomiCloudMapExtractorData) -> str | None:
+    """Why the map shown is not current, as a translated message; None when it is."""
+    if data.status is XiaomiCloudMapExtractorConnectorStatus.FAILED_MAP_DOWNLOAD:
+        if data.lan_reachable is False:
+            # A Roborock names its map only on the LAN (the LAN repair has the fix, issues.py).
+            return "vacuum_unreachable"
+        if data.map_not_uploaded:
+            return "map_not_uploaded"
+    return _STATUS_FAILURE_KEYS.get(data.status)
+
+
+class XiaomiCloudMapExtractorDataUpdateCoordinator(DataUpdateCoordinator[XiaomiCloudMapExtractorData]):
+
     def __init__(
-        self: Self,
-        hass: HomeAssistant,
-        connector: XiaomiCloudMapExtractorConnector,
+            self: Self,
+            hass: HomeAssistant,
+            connector: XiaomiCloudMapExtractorConnector,
+            config_entry: ConfigEntry | None = None,
     ) -> None:
         self.connector = connector
+        self.auth_issue: AuthIssue | None = None
+        # always_update=False: an update that brings the same map and status writes no state.
         super().__init__(
             hass,
             _LOGGER,
+            config_entry=config_entry,
             name=DOMAIN,
             update_interval=DEFAULT_UPDATE_INTERVAL,
             update_method=self.update_data,
+            always_update=False,
         )
 
     async def update_data(self: Self) -> XiaomiCloudMapExtractorData:
         try:
-            return await self.connector.get_data()
+            data = await self.connector.get_data()
         except (
-            FailedLoginException,
-            InvalidCredentialsException,
-            InvalidDeviceTokenException,
-            TwoFactorAuthRequiredException,
-            CaptchaRequiredException,
-            DeviceNotFoundException,
+                FailedLoginException,
+                InvalidCredentialsException,
+                TwoFactorAuthRequiredException,
+                CaptchaRequiredException,
         ) as err:
-            _LOGGER.error(err)
-            _LOGGER.debug("Triggering reauth flow...")
-            raise ConfigEntryAuthFailed(err) from err
-        except XiaomiCloudMapExtractorException as err:
-            _LOGGER.error(err)
-            raise UpdateFailed(err) from err
-
-    @callback
-    def async_redraw(self: Self, _: Event[EventStateChangedData]) -> None:
-        """Draw the map again from its last download, for a robot that moved.
-
-        The drawing runs in the executor, so it is started here and finished in
-        a task of its own.
-        """
-        self.hass.async_create_background_task(self._async_redraw(), f"{DOMAIN} redraw")
-
-    async def _async_redraw(self: Self) -> None:
-        """Redraw, and tell the entities directly when anything was drawn.
-
-        async_set_updated_data would put the next refresh off each time, and
-        the downloads would stop while the robot kept moving.
-        """
-        if await self.connector.redraw():
-            self.async_update_listeners()
+            self.auth_issue = auth_issue_for(err)
+            _LOGGER.debug("Triggering reauth flow (%s)...", self.auth_issue.reason)
+            raise ConfigEntryAuthFailed(
+                str(err), translation_domain=DOMAIN, translation_key=self.auth_issue.reason
+            ) from err
+        except Exception as err:  # every failure gets a translated message
+            if self.config_entry is not None:
+                async_report_update(self.hass, self.config_entry, err)
+            key = update_failure_key(err)
+            raise UpdateFailed(str(err) or key, translation_domain=DOMAIN, translation_key=key) from err
+        self.auth_issue = None
+        if self.config_entry is not None:
+            async_check_map_format(self.hass, self.config_entry, data.status)
+            async_report_update(self.hass, self.config_entry, data)
+        return data
 
     async def force_update_data(self) -> None:
         self.connector.force_refresh()
-        await self.async_request_refresh()
+        await self.async_refresh()
+        if not self.last_update_success:
+            err = self.last_exception
+            if (
+                isinstance(err, HomeAssistantError)
+                and err.translation_domain == DOMAIN
+                and err.translation_key
+            ):
+                raise HomeAssistantError(
+                    translation_domain=DOMAIN,
+                    translation_key=err.translation_key,
+                    translation_placeholders=err.translation_placeholders,
+                ) from err
+            detail = str(err) if err is not None else ""
+            raise HomeAssistantError(
+                translation_domain=DOMAIN,
+                translation_key="force_update_failed",
+                translation_placeholders={"error": detail or "unknown error"},
+            ) from err
+        if self.data is not None and (status_key := status_failure_key(self.data)):
+            raise HomeAssistantError(
+                translation_domain=DOMAIN,
+                translation_key=status_key,
+            )
 
     async def set_auto_updating(self, updating: bool) -> None:
         self.connector.set_auto_updating(updating)

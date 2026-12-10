@@ -1,9 +1,9 @@
-from typing import Any, Self
+from typing import Self, Any
 
 from vacuum_map_parser_base.map_data import MapData
 from vacuum_map_parser_base.map_data_parser import MapDataParser
 
-from .base.model import VacuumApi, VacuumConfig
+from .base.model import VacuumConfig, VacuumApi
 from .base.vacuum_v2 import BaseXiaomiCloudVacuumV2
 
 
@@ -17,7 +17,7 @@ class UnsupportedCloudVacuum(BaseXiaomiCloudVacuumV2):
             vacuum_config.sizes,
             vacuum_config.drawables,
             vacuum_config.image_config,
-            vacuum_config.texts,
+            vacuum_config.texts
         )
 
     @staticmethod
@@ -28,20 +28,22 @@ class UnsupportedCloudVacuum(BaseXiaomiCloudVacuumV2):
     def map_archive_extension(self: Self):
         return "unknown"
 
-    async def should_update_map(self: Self) -> bool:
+    async def should_update_map(self: Self) -> bool | None:
         return False
 
     @property
     def map_data_parser(self: Self) -> MapDataParser:
         return self._unsupported_map_data_parser
 
+    def _parse_health_detail(self: Self) -> dict[str, Any]:
+        return {"unsupported_model": True}
+
     def decode_and_parse(self: Self, raw_map: bytes) -> MapData | None:
-        return self._unsupported_map_data_parser.create_empty(
-            f"Vacuum\n{self.model}\nis not supported"
-        )
+        return self._unsupported_map_data_parser.create_empty(f"Vacuum\n{self.model}\nis not supported")
 
 
 class UnsupportedMapDataParser(MapDataParser):
+
     def parse(self, raw: bytes, *args: Any, **kwargs: Any) -> MapData:
         return MapData()
 

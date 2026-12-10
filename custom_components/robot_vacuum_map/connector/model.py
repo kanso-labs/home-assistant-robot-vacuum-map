@@ -1,9 +1,9 @@
 import base64
 import enum
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from enum import IntEnum
-from typing import Any, Self
+from typing import Self, Any
 
 from vacuum_map_parser_base.config.color import ColorsPalette
 from vacuum_map_parser_base.config.drawable import Drawable
@@ -12,9 +12,9 @@ from vacuum_map_parser_base.config.size import Sizes
 from vacuum_map_parser_base.config.text import Text
 from vacuum_map_parser_base.map_data import MapData
 
+from .vacuums.base.model import VacuumApi
 from .utils.dict_operations import as_dict_of_dict
 from .utils.list_operations import as_list_of_dict
-from .vacuums.base.model import LiveProperties, VacuumApi
 
 
 class XiaomiCloudMapExtractorConnectorStatus(IntEnum):
@@ -28,6 +28,8 @@ class XiaomiCloudMapExtractorConnectorStatus(IntEnum):
     INVALID_TOKEN = enum.auto()
     FAILED_MAP_DOWNLOAD = enum.auto()
     FAILED_MAP_PARSING = enum.auto()
+    MAP_SAVING_DISABLED = enum.auto()
+    MAP_ENCRYPTED = enum.auto()
 
 
 @dataclass
@@ -46,24 +48,32 @@ class XiaomiCloudMapExtractorConnectorConfiguration:
     drawables: list[Drawable]
     sizes: Sizes
     texts: list[Text]
-    live_properties: LiveProperties | None = None
+    fit_to_explored: bool = False
 
 
 @dataclass
 class XiaomiCloudMapExtractorData:
-    map_data: MapData | None = None
+    """Equal to the previous update when the map and the status are the same.
+
+    The coordinator skips updating the entities then, so an update that only ran again writes no
+    new state (logbook, recorder). The timestamps of that update do not count.
+    """
+    map_data: MapData | None = field(default=None, compare=False)
     map_data_raw: bytes | None = None
     map_image: bytes | None = None
     two_factor_url: str | None = None
-    last_update_timestamp: datetime | None = None
-    last_successful_update_timestamp: datetime | None = None
+    last_update_timestamp: datetime | None = field(default=None, compare=False)
+    last_successful_update_timestamp: datetime | None = field(default=None, compare=False)
     last_real_update_timestamp: datetime | None = None
-    # When the image last changed, which a redraw does without a download.
-    last_image_update_timestamp: datetime | None = None
-    status: XiaomiCloudMapExtractorConnectorStatus = (
-        XiaomiCloudMapExtractorConnectorStatus.UNKNOWN
-    )
-    additional_vacuum_data: dict[str, Any] | None = None
+    status: XiaomiCloudMapExtractorConnectorStatus = XiaomiCloudMapExtractorConnectorStatus.UNKNOWN
+    additional_vacuum_data: dict[str, Any] | None = field(default=None, compare=False)
+    # Whether the vacuum answered on the local network during this update; None when it was not asked.
+    lan_reachable: bool | None = field(default=None, compare=False)
+    # The last download failed because the vacuum named no map: it has not uploaded one (coordinator.py).
+    map_not_uploaded: bool = field(default=False, compare=False)
+    # Whether this update tried to download the map. An update that showed the cached map (a docked
+    # vacuum) repeats the last status without trying again, so it is no new failure (issues.py).
+    map_requested: bool = field(default=False, compare=False)
 
     def as_dict(self: Self) -> dict[str, Any]:
         map_data_dict = self.map_data and {
@@ -71,9 +81,7 @@ class XiaomiCloudMapExtractorData:
             "charger": self.map_data.charger and self.map_data.charger.as_dict(),
             "goto": self.map_data.goto and self.map_data.goto.as_dict(),
             "goto_path": self.map_data.goto_path and self.map_data.goto_path.as_dict(),
-            "image": self.map_data
-            and self.map_data.image
-            and self.map_data.image.as_dict(),
+            "image": self.map_data and self.map_data.image and self.map_data.image.as_dict(),
             "no_go_areas": as_list_of_dict(self.map_data.no_go_areas),
             "no_mopping_areas": as_list_of_dict(self.map_data.no_mopping_areas),
             "no_carpet_areas": as_list_of_dict(self.map_data.no_carpet_areas),
@@ -81,16 +89,12 @@ class XiaomiCloudMapExtractorData:
             "obstacles": as_list_of_dict(self.map_data.obstacles),
             "ignored_obstacles": as_list_of_dict(self.map_data.ignored_obstacles),
             "obstacles_with_photo": as_list_of_dict(self.map_data.obstacles_with_photo),
-            "ignored_obstacles_with_photo": as_list_of_dict(
-                self.map_data.ignored_obstacles_with_photo
-            ),
+            "ignored_obstacles_with_photo": as_list_of_dict(self.map_data.ignored_obstacles_with_photo),
             "path": self.map_data.path and self.map_data.path.as_dict(),
-            "predicted_path": self.map_data.predicted_path
-            and self.map_data.predicted_path.as_dict(),
+            "predicted_path": self.map_data.predicted_path and self.map_data.predicted_path.as_dict(),
             "mop_path": self.map_data.mop_path and self.map_data.mop_path.as_dict(),
             "rooms": as_dict_of_dict(self.map_data.rooms),
-            "vacuum_position": self.map_data.vacuum_position
-            and self.map_data.vacuum_position.as_dict(),
+            "vacuum_position": self.map_data.vacuum_position and self.map_data.vacuum_position.as_dict(),
             "vacuum_room": self.map_data.vacuum_room,
             "vacuum_room_name": self.map_data.vacuum_room_name,
             "walls": as_list_of_dict(self.map_data.walls),
@@ -99,22 +103,17 @@ class XiaomiCloudMapExtractorData:
             "map_name": self.map_data.map_name,
             "additional_parameters": self.map_data.additional_parameters,
             "calibration": self.map_data.calibration(),
+            "additional_vacuum_data": self.additional_vacuum_data,
         }
         return {
             "map_data": map_data_dict,
-            "map_data_raw": self.map_data_raw
-            and base64.b64encode(self.map_data_raw).decode(),
+            "map_data_raw": self.map_data_raw and base64.b64encode(self.map_data_raw).decode(),
             "map_image": self.map_image and base64.b64encode(self.map_image).decode(),
-            "last_update_timestamp": self.last_update_timestamp
-            and self.last_update_timestamp.strftime("%Y-%m-%d %H:%M:%S"),
-            "last_successful_update_timestamp": self.last_successful_update_timestamp
-            and self.last_successful_update_timestamp.strftime("%Y-%m-%d %H:%M:%S"),
-            "last_real_update_timestamp": self.last_real_update_timestamp
-            and self.last_real_update_timestamp.strftime("%Y-%m-%d %H:%M:%S"),
-            "last_image_update_timestamp": self.last_image_update_timestamp
-            and self.last_image_update_timestamp.strftime("%Y-%m-%d %H:%M:%S"),
+            "last_update_timestamp": self.last_update_timestamp and self.last_update_timestamp.strftime(
+                "%Y-%m-%d %H:%M:%S"),
+            "last_successful_update_timestamp": self.last_successful_update_timestamp and self.last_successful_update_timestamp.strftime(
+                "%Y-%m-%d %H:%M:%S"),
+            "last_real_update_timestamp": self.last_real_update_timestamp and self.last_real_update_timestamp.strftime(
+                "%Y-%m-%d %H:%M:%S"),
             "status": self.status,
-            # Beside the map rather than in it, so a refresh whose map did not
-            # parse still shows what the vacuum reported.
-            "additional_vacuum_data": self.additional_vacuum_data,
         }

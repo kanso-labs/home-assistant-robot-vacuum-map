@@ -38,7 +38,6 @@ Python and uv that `.tool-versions` pins on the path.
 | Install the tools              | `mise install`                                                                                                                 |                                                                 |
 | Run the tests                  | `uv run pytest`                                                                                                                | Against the Home Assistant release `pyproject.toml` pins        |
 | Lint Python                    | `uv run ruff check`                                                                                                            | `Lint Python` runs this in CI                                   |
-| Format Python                  | `uv run ruff format`                                                                                                           | CI runs it with `--check`                                       |
 | Format YAML, JSON and Markdown | `npx prettier --write .`                                                                                                       | CI checks at the version `lint.yaml` pins in `PRETTIER_VERSION` |
 | Validate with hassfest         | `docker run --rm -v "$PWD:/github/workspace" "$(grep -o 'ghcr.io/home-assistant/hassfest:[^ ]*' .github/workflows/lint.yaml)"` | The image and tag `lint.yaml` runs, read from it                |
 
@@ -107,11 +106,14 @@ first, then every copy.
   `roborock` integrations pin, take that pin as a minimum, `>=`. Every other
   requirement is pinned exactly.
 
-**ruff formats and lints the Python, and Prettier the YAML, JSON and Markdown.**
-ruff runs at its defaults, apart from three rules waived for `connector/`; see
-Traps. `pyproject.toml` pins every development dependency exactly, and its
-`version` of `0.0.0` is only there because uv needs one: the integration's
-version is `manifest.json`'s.
+**ruff lints the Python, and Prettier formats the YAML, JSON and Markdown.**
+ruff takes Better Xiaomi Cloud Map Extractor's settings: line length 120 and
+Home Assistant Core's correctness, async, logging and security rules, with no
+waivers. Nothing formats the Python, because Better does not: reformatting its
+files would make every later sync from it conflict. Write new Python in the
+style of the file around it. `pyproject.toml` pins every development dependency
+exactly, and its `version` of `0.0.0` is only there because uv needs one: the
+integration's version is `manifest.json`'s.
 
 ## Releases
 
@@ -220,8 +222,8 @@ upstream commit rarely applies. Bring one in like this:
    git log --oneline 688fe3e..refs/upstream/dev_extracted_libraries
    ```
 
-2. Make the change by hand under `custom_components/robot_vacuum_map/`, run
-   `uv run ruff format`, and add a test that fails without it.
+2. Make the change by hand under `custom_components/robot_vacuum_map/`, in the
+   style of the file around it, and add a test that fails without it.
 3. Credit its author with a `Co-authored-by:` trailer. The squash merge keeps
    only the pull request title, so make sure the trailer is still in the merge
    box when the pull request merges.
@@ -307,12 +309,6 @@ and failed `Validate with HACS` with
 the first pull requests picked up its closing keyword, so merging them closed
 nothing, and the issues were closed by hand. The siblings' pull requests link
 normally, and the cause is not known. Check the issue after a merge.
-
-**The connector waives three ruff rules.** `BLE001`, `DTZ005` and `S110` are off
-for `connector/` in `pyproject.toml`. Upstream's connector catches whatever a
-cloud or device call raises and logs it, and compares naive local timestamps
-only with each other. Making them timezone-aware would touch the session data
-the connector persists.
 
 **Xiaomi Home is read, never imported.** When Xiaomi's own integration,
 `xiaomi_home`, has the vacuum, `xiaomi_home.py` reads the S20+'s status and live

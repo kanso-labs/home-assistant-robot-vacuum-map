@@ -1,8 +1,11 @@
 import asyncio
+import hashlib
 import logging
+import time
 from abc import ABC, abstractmethod
-from collections.abc import Callable
-from typing import Any, Self
+from collections.abc import Hashable
+from dataclasses import dataclass
+from typing import Self, Any
 
 from vacuum_map_parser_base.config.color import ColorsPalette
 from vacuum_map_parser_base.config.drawable import Drawable
@@ -12,11 +15,28 @@ from vacuum_map_parser_base.config.text import Text
 from vacuum_map_parser_base.map_data import MapData
 from vacuum_map_parser_base.map_data_parser import MapDataParser
 
-from ...utils.exceptions import FailedMapDownloadException, FailedMapParseException
+from .model import VacuumConfig, VacuumApi
+from ...health import HealthRecorder, StageStatus, http_failure_reason
+from ...utils.exceptions import FailedMapDownloadException, FailedMapParseException, MapNotUploadedException
 from ...xiaomi_cloud.connector import XiaomiCloudConnector
-from .model import VacuumApi, VacuumConfig
 
 _LOGGER = logging.getLogger(__name__)
+
+
+@dataclass
+class MapUpdateTimings:
+    """Per-step timings (ms) and cache-skip flags for one map update."""
+
+    name_ms: float = 0.0
+    url_ms: float = 0.0
+    download_ms: float = 0.0
+    parse_ms: float = 0.0
+    render_ms: float = 0.0
+    total_ms: float = 0.0
+    unchanged: bool = False
+    skipped_download: bool = False
+    skipped_parse: bool = False
+    skipped_render: bool = False
 
 
 class BaseXiaomiCloudVacuum(ABC):
@@ -30,6 +50,9 @@ class BaseXiaomiCloudVacuum(ABC):
     _image_config: ImageConfig
     _sizes: Sizes
     _texts: list[Text]
+    # Whether the vacuum answered on the local network at the last should_update_map; None when it
+    # was not asked (vendors whose maps and status come only from the cloud).
+    lan_reachable: bool | None = None
 
     def __init__(self: Self, vacuum_config: VacuumConfig) -> None:
         self.model = vacuum_config.model
@@ -42,27 +65,93 @@ class BaseXiaomiCloudVacuum(ABC):
         self._image_config = vacuum_config.image_config
         self._sizes = vacuum_config.sizes
         self._texts = vacuum_config.texts
+        self._health: HealthRecorder | None = vacuum_config.health
+        self.last_timings: MapUpdateTimings | None = None
+        self._active_timings: MapUpdateTimings | None = None
+        self._last_download_key: Hashable | None = None
+        self._last_parse_key: bytes | None = None
+        self._last_map_data: MapData | None = None
+        self._last_raw_map_data: bytes | None = None
+        self._last_download_had_url: bool = True
+
+    def _record_health(
+        self: Self,
+        stage: str,
+        status: StageStatus,
+        reason: str,
+        detail: dict[str, Any] | None = None,
+    ) -> None:
+        if self._health is not None:
+            self._health.record(stage, status, reason, detail)
+
+    def _record_lan_run_state(
+        self: Self,
+        status: StageStatus,
+        reason: str,
+        *,
+        moving: bool | None,
+        status_code: int | None,
+        lan_reachable: bool,
+        error_type: str | None = None,
+    ) -> None:
+        """Record `run_state` for a status read over the local network."""
+        detail: dict[str, Any] = {
+            "source": "lan",
+            "moving": moving,
+            "status_code": status_code,
+            "lan_reachable": lan_reachable,
+        }
+        if error_type is not None:
+            detail["error_type"] = error_type
+        self._record_health("run_state", status, reason, detail)
+
+    def _download_failure(self: Self) -> tuple[str, dict[str, Any]]:
+        """Why the last download returned nothing, read right after it (the update holds a lock)."""
+        dl_err = getattr(self._connector, "last_download_error", None)
+        http_status, err_type = dl_err if isinstance(dl_err, tuple) and len(dl_err) == 2 else (None, None)
+        return http_failure_reason(http_status, err_type)
+
+    def _api_error_code(self: Self, api_response: Any) -> int | None:
+        """The error code of a failed cloud call: from its response, else the one the connector kept."""
+        for code in (
+            api_response.get("code") if isinstance(api_response, dict) else None,
+            (getattr(self._connector, "last_api_error", None) or {}).get("api_code"),
+        ):
+            if isinstance(code, int) and not isinstance(code, bool):
+                return code
+        return None
+
+    def _parse_health_detail(self: Self) -> dict[str, Any]:
+        """Vendor-specific redacted detail merged into `map_parse` on success."""
+        return {}
 
     @staticmethod
     @abstractmethod
     def vacuum_platform() -> VacuumApi:
         pass
 
-    @staticmethod
-    def position_property(model: str) -> tuple[int, int] | None:
-        """The MIoT property a model publishes its position in, where known.
-
-        A change to it can be drawn without a download, through redraw.
-        """
-        return None
-
     @property
     @abstractmethod
     def map_archive_extension(self: Self) -> str:
         pass
 
-    async def should_update_map(self: Self) -> bool:
-        return True
+    async def should_update_map(self: Self) -> bool | None:
+        """Whether the vacuum may have a new map: True while it moves, False while it is idle.
+
+        None when the vacuum cannot tell (no status on the local network); the connector then
+        downloads less often once the map stops changing.
+        """
+        return None
+
+    async def map_signal(self: Self) -> Hashable | None:
+        """A value read without downloading the map that changes when an idle vacuum's map changes.
+
+        Another map, rooms or no-go zones edited in the Xiaomi Home app while the vacuum stands still.
+        Read once a minute while `should_update_map` says the vacuum is idle; None when the vendor has
+        no such value or it could not be read, and then the shown map is kept until the vacuum moves.
+        Never raises: the map download handles the session and reports failures.
+        """
+        return None
 
     @property
     @abstractmethod
@@ -70,8 +159,17 @@ class BaseXiaomiCloudVacuum(ABC):
         pass
 
     def decode_and_parse(self: Self, raw_map: bytes) -> MapData:
-        decoded_map = self.map_data_parser.unpack_map(raw_map)
-        return self.map_data_parser.parse(decoded_map)
+        # The parser packages raise whatever their decompression or decoding hits (zlib, gzip,
+        # struct, an index past the end); each is a map that could not be read.
+        try:
+            decoded_map = self.map_data_parser.unpack_map(raw_map)
+            return self.map_data_parser.parse(decoded_map)
+        except FailedMapParseException:
+            raise
+        except Exception as err:
+            self._record_health("map_parse", "failed", "parse_failed", {"error_type": type(err).__name__})
+            _LOGGER.debug("Failed to read the %s map: %r", self.model, err)
+            raise FailedMapParseException() from err
 
     @abstractmethod
     async def get_map_url(self: Self, map_name: str) -> str | None:
@@ -80,54 +178,145 @@ class BaseXiaomiCloudVacuum(ABC):
     async def get_map_name(self: Self) -> str | None:
         return "0"
 
+    # Names a vendor's get_map_name gives when the vacuum has no map object to download.
+    missing_map_names: frozenset[str] = frozenset()
+
+    def has_map_name(self: Self, map_name: str | None) -> bool:
+        return bool(map_name) and map_name not in self.missing_map_names
+
+    async def _prepare_get_map(self: Self) -> None:
+        """Vendor hook called before get_map_name (e.g. reading MIoT state and live pose/path)."""
+        return None
+
+    def _download_cache_key(self: Self, map_name: str | None) -> Hashable | None:
+        """A key that provably identifies the cloud object version without downloading it, or None."""
+        return None
+
+    def _parse_cache_extra(self: Self) -> bytes:
+        """Extra inputs outside raw_map_data that affect decode_and_parse."""
+        return b""
+
+    def _parse_cache_key(self: Self, raw_map_data: bytes) -> bytes:
+        digest = hashlib.sha256(raw_map_data)
+        extra = self._parse_cache_extra()
+        if extra:
+            digest.update(b"\x00")
+            digest.update(extra)
+        return digest.digest()
+
+    def _on_map_cache_hit(self: Self) -> None:
+        """Vendor hook called when get_map returns a cached MapData."""
+        return None
+
     async def get_map(self: Self) -> tuple[MapData, bytes]:
-        _LOGGER.debug("Getting map name...")
-        map_name = await self.get_map_name()
-        _LOGGER.debug('Got map name: "%s".', map_name)
-        _LOGGER.debug("Downloading map...")
-        raw_map_data = await self.get_raw_map_data(map_name)
-        if raw_map_data is None:
-            _LOGGER.error("FailedMapDownloadException")
-            raise FailedMapDownloadException()
-        _LOGGER.debug('Downloaded raw map: "%d".', len(raw_map_data))
-        _LOGGER.debug("Parsing map...")
-        # Decrypting, parsing and drawing take long enough to hold up Home
-        # Assistant, so they run in the executor.
-        map_data = await self._in_executor(self.decode_and_parse, raw_map_data)
-        _LOGGER.debug(
-            "Parsed map: (%d x %d)",
-            map_data.image.dimensions.height,
-            map_data.image.dimensions.width,
-        )
-        if map_data is not None:
+        timings = MapUpdateTimings()
+        self._active_timings = timings
+        total_start = time.perf_counter()
+        try:
+            name_start = time.perf_counter()
+            await self._prepare_get_map()
+            _LOGGER.debug("Getting map name...")
+            map_name = await self.get_map_name()
+            timings.name_ms = max(
+                0.0,
+                (time.perf_counter() - name_start) * 1000 - timings.url_ms - timings.download_ms,
+            )
+            _LOGGER.debug("Got map name: \"%s\".", map_name)
+
+            download_key = self._download_cache_key(map_name)
+            if (
+                download_key is not None
+                and download_key == self._last_download_key
+                and self._last_map_data is not None
+                and self._last_raw_map_data is not None
+            ):
+                _LOGGER.debug("Map object unchanged, skipping download and parse.")
+                timings.unchanged = True
+                timings.skipped_download = True
+                timings.skipped_parse = True
+                self._last_map_data.map_name = map_name
+                self._on_map_cache_hit()
+                self._record_health("map_download", "skipped", "cache_hit")
+                self._record_health("map_parse", "skipped", "cache_hit")
+                return self._last_map_data, self._last_raw_map_data
+
+            if not self.has_map_name(map_name):
+                # No object to ask the cloud a URL for: the URL call could only fail.
+                self._record_health("map_name", "failed", "map_not_uploaded")
+                _LOGGER.debug("No map name from the %s, skipping the download", self.model)
+                raise MapNotUploadedException()
+            _LOGGER.debug("Downloading map...")
+            self._last_download_had_url = True
+            raw_map_data = await self.get_raw_map_data(map_name)
+            if raw_map_data is None:
+                if not self._last_download_had_url:
+                    self._record_health("map_download", "failed", "no_url")
+                else:
+                    reason, detail = self._download_failure()
+                    self._record_health("map_download", "failed", reason, detail)
+                _LOGGER.error("FailedMapDownloadException")
+                raise FailedMapDownloadException()
+            self._record_health("map_download", "ok", "ok", {"http_status": 200, "bytes": len(raw_map_data)})
+            _LOGGER.debug("Downloaded raw map: \"%d\".", len(raw_map_data))
+
+            parse_key = self._parse_cache_key(raw_map_data)
+            if parse_key == self._last_parse_key and self._last_map_data is not None:
+                _LOGGER.debug("Raw map unchanged, skipping parse.")
+                timings.unchanged = True
+                timings.skipped_parse = True
+                self._last_map_data.map_name = map_name
+                self._last_raw_map_data = raw_map_data
+                self._last_download_key = download_key
+                self._on_map_cache_hit()
+                self._record_health("map_parse", "skipped", "cache_hit")
+                return self._last_map_data, raw_map_data
+
+            _LOGGER.debug("Parsing map...")
+            parse_start = time.perf_counter()
+            map_data = await asyncio.to_thread(self.decode_and_parse, raw_map_data)
+            timings.parse_ms = (time.perf_counter() - parse_start) * 1000
+            if map_data is None or map_data.image is None:
+                self._record_health("map_parse", "failed", "empty_image")
+                _LOGGER.debug("The %s map parsed to nothing", self.model)
+                raise FailedMapParseException()
+            self._record_health(
+                "map_parse",
+                "ok",
+                "ok",
+                {
+                    "rooms_count": len(map_data.rooms) if map_data.rooms else 0,
+                    "has_path": bool(map_data.path and getattr(map_data.path, "path", None)),
+                    "has_vacuum_position": map_data.vacuum_position is not None,
+                    "has_charger": map_data.charger is not None,
+                    **self._parse_health_detail(),
+                },
+            )
+            _LOGGER.debug("Parsed map: (%d x %d)", map_data.image.dimensions.height, map_data.image.dimensions.width)
             map_data.map_name = map_name
-        else:
-            _LOGGER.error("FailedMapParseException")
-            raise FailedMapParseException()
-        return map_data, raw_map_data
+            self._last_map_data = map_data
+            self._last_raw_map_data = raw_map_data
+            self._last_parse_key = parse_key
+            self._last_download_key = download_key
+            return map_data, raw_map_data
+        finally:
+            timings.total_ms = (time.perf_counter() - total_start) * 1000
+            self.last_timings = timings
+            self._active_timings = None
 
     async def get_raw_map_data(self: Self, map_name: str | None) -> bytes | None:
         if map_name is None:
+            self._last_download_had_url = False
             return None
+        t0 = time.perf_counter()
         map_url = await self.get_map_url(map_name)
-        return await self._connector.get_raw_map_data(map_url)
-
-    async def redraw(self: Self, raw_map: bytes) -> MapData | None:
-        """The map drawn again from its last download, with newer live data.
-
-        It asks nothing of the vacuum or the cloud. None means there is nothing
-        new to draw, as for every vacuum without live data.
-        """
-        return None
+        t1 = time.perf_counter()
+        self._last_download_had_url = map_url is not None
+        raw = await self._connector.get_raw_map_data(map_url)
+        t2 = time.perf_counter()
+        if self._active_timings is not None:
+            self._active_timings.url_ms += (t1 - t0) * 1000
+            self._active_timings.download_ms += (t2 - t1) * 1000
+        return raw
 
     def additional_data(self: Self) -> dict[str, Any]:
         return {}
-
-    @staticmethod
-    async def _in_executor[T](call: Callable[..., T], *args: Any) -> T:
-        """Run a blocking call, as every python-miio read is, in the executor.
-
-        python-miio waits for the vacuum to answer, and retries when it does not,
-        so on the event loop a slow vacuum would hold up all of Home Assistant.
-        """
-        return await asyncio.get_running_loop().run_in_executor(None, call, *args)

@@ -5,17 +5,29 @@
       "already_in_progress": "Configuration flow is already in progress",
       "cloud_no_devices": "No vacuums found for this Xiaomi Cloud account.",
       "reauth_successful": "Re-authentication was successful",
+      "reauth_wrong_vacuum": "The selected vacuum is not the one this entry was configured for.",
       "unknown": "Unexpected error"
     },
     "error": {
-      "cloud_login_error": "Could not login to Xiaomi Cloud, check the credentials.",
+      "cannot_connect": "Could not reach Xiaomi Cloud. Check Home Assistant's internet connection, then submit to try again.",
+      "cloud_login_error": "Xiaomi rejected the login. Check the username and password.",
       "cloud_no_devices": "No vacuums found for this Xiaomi Cloud account.",
       "invalid_captcha": "Invalid captcha provided, try again.",
-      "invalid_vacuum": "Connection to vacuum failed, please check the configuration."
+      "invalid_two_factor_code": "Xiaomi did not accept this code. Enter the newest code Xiaomi sent, or leave the field empty and submit after verifying through the page linked above.",
+      "invalid_vacuum": "Connection to vacuum failed, please check the configuration.",
+      "qr_code_unavailable": "Xiaomi did not hand out a QR code. Submit to try again in a moment, or log in with username and password instead.",
+      "qr_failed": "The QR login failed unexpectedly. Submit to get a new code, or log in with username and password instead.",
+      "qr_rejected": "Xiaomi did not complete the QR login (it was declined or the code was already used). Submit to get a new code.",
+      "qr_timeout": "The QR code expired before the login was approved. Submit to get a new code.",
+      "session_not_saved": "Home Assistant could not save the Xiaomi Cloud session (is the disk full or read-only?). Fix that and submit again.",
+      "session_rejected": "Xiaomi accepted the login but then refused the session. Submit to log in again.",
+      "two_factor_code_not_sent": "Xiaomi did not send a code this time. Open the verification page linked above, finish the verification there, then submit this form with the field left empty.",
+      "unexpected_response": "Xiaomi answered in a way this integration does not understand. Try again in a few minutes; if it keeps happening, report it on the integration's issue tracker.",
+      "verification_incomplete": "Xiaomi accepted the code but did not finish the login. Submit this form with the field left empty to log in again, or log in with the QR code instead."
     },
     "flow_title": "{name}",
     "progress": {
-      "wait_for_login": "Scan the QR code or use [this link]({login_link}) to log in:\n![](data:image/jpeg;base64,{qr_image_b64})"
+      "wait_for_login": "Scan the QR code with the Xiaomi Home app and approve the login there, or open [this link]({login_link}) on your phone or computer and sign in to your Xiaomi account. The code is valid for a few minutes.\n![](data:image/jpeg;base64,{qr_image_b64})"
     },
     "step": {
       "auth_captcha": {
@@ -36,15 +48,20 @@
         "description": "Choose login method.",
         "menu_options": {
           "auth_credentials": "Credentials",
-          "auth_qr": "QR code/login link"
+          "auth_qr": "QR code/login link",
+          "auth_saved_credentials": "Log in again with the saved username and password"
         }
+      },
+      "auth_qr_failed": {
+        "description": "Submit to show a new QR code. To log in with username and password instead, close this dialog and start again.",
+        "title": "QR code login did not finish"
       },
       "auth_two_factor": {
         "data": {
-          "two_factor_code": "Two-factor code"
+          "two_factor_code": "Verification code"
         },
-        "description": "Please provide the two-factor authentication code from the email.",
-        "title": "Two-factor authentication"
+        "description": "Xiaomi wants to confirm it's you and has sent a verification code to the email address (or phone) of your account. Enter it below.\n\nNo code? Open [this verification page]({verification_url}) on a device connected to the same network (same public IP) as Home Assistant, finish the verification there, then come back and submit this form with the field left empty to log in again.",
+        "title": "Verify your Xiaomi account"
       },
       "confirm_data": {
         "data": {
@@ -57,9 +74,21 @@
         },
         "description": "Confirm detected device configuration."
       },
+      "devices_failed": {
+        "description": "The login worked, but the list of vacuums could not be loaded from Xiaomi Cloud. Submit to try again.",
+        "title": "Could not load your vacuums"
+      },
+      "reauth_captcha": {
+        "description": "The Xiaomi Cloud session for {name} expired and could not be renewed automatically. When Home Assistant tried to log in again with the saved password, Xiaomi asked for a captcha, which only you can solve.\n\nSubmit to continue: you'll log in again and see the captcha image.",
+        "title": "Xiaomi asked for a captcha"
+      },
       "reauth_confirm": {
-        "description": "The Robot Vacuum Map integration needs to re-authenticate your account in order to update the tokens or add missing cloud credentials.",
+        "description": "Home Assistant could not keep the Xiaomi Cloud session for {name} alive and needs you to log in again. The map stays on its last version until you do.",
         "title": "Authentication expired for {name}"
+      },
+      "reauth_verification": {
+        "description": "The Xiaomi Cloud session for {name} expired and could not be renewed automatically. When Home Assistant tried to log in again with the saved password, Xiaomi asked to verify that it's you.\n\n1. Open [this verification page]({verification_url}) on a device connected to the same network (same public IP) as Home Assistant and complete the verification.\n2. Come back and submit to log in again.",
+        "title": "Xiaomi asked to verify your account"
       },
       "select_vacuum": {
         "data": {
@@ -507,6 +536,287 @@
       }
     }
   },
+  "exceptions": {
+    "captcha_required": {
+      "message": "Xiaomi asked for a captcha to log in again. Open the re-authentication in Settings to continue."
+    },
+    "cloud_unavailable": {
+      "message": "Xiaomi Cloud could not be reached. The map updates again on its own once it answers."
+    },
+    "device_not_found": {
+      "message": "The vacuum was not found in the Xiaomi Cloud account. Open the re-authentication in Settings to log in again."
+    },
+    "force_update_failed": {
+      "message": "Failed to update the map: {error}"
+    },
+    "invalid_credentials": {
+      "message": "Xiaomi rejected the saved username or password. Open the re-authentication in Settings to log in again."
+    },
+    "login_retry_later": {
+      "message": "Logging in to Xiaomi Cloud failed a moment ago; Home Assistant waits before trying again so Xiaomi does not ask for a captcha."
+    },
+    "map_download_failed": {
+      "message": "The map could not be downloaded from Xiaomi Cloud. It is retried on the next update."
+    },
+    "map_encrypted": {
+      "message": "Xiaomi Cloud sends this vacuum's map encrypted, and this integration can't decrypt maps of this model yet. Nothing in your configuration causes it; Settings → Repairs says where support for the model is tracked."
+    },
+    "map_not_uploaded": {
+      "message": "The vacuum has not uploaded a map to Xiaomi Cloud, so there is nothing to download. Open the vacuum in the Xiaomi Home app. If it shows as offline there, restart the vacuum and check that it can reach the internet: Home Assistant may still reach it on your local network, but the map only comes through Xiaomi Cloud. If it is online, open its map in the app once or let it finish a cleaning. The map appears on the next update."
+    },
+    "map_parse_failed": {
+      "message": "The downloaded map could not be read. It is retried on the next update."
+    },
+    "map_saving_disabled": {
+      "message": "Map saving is turned off on the vacuum, so Xiaomi Cloud has no map to download. Turn on map saving in the Xiaomi Home app, in the vacuum's settings; the map comes back on the next update."
+    },
+    "session_expired": {
+      "message": "The Xiaomi Cloud session expired and could not be renewed. Open the re-authentication in Settings to log in again."
+    },
+    "unexpected_error": {
+      "message": "The map update failed unexpectedly. It is retried on the next update; if it keeps happening, report it on the integration's issue tracker with a debug log."
+    },
+    "vacuum_not_in_region": {
+      "message": "The vacuum was not found in the configured Xiaomi Cloud region. If this continues, Settings → Repairs offers to look it up."
+    },
+    "vacuum_token_refused": {
+      "message": "The vacuum refused the stored token. If this continues, Settings → Repairs offers to update it."
+    },
+    "vacuum_unreachable": {
+      "message": "The vacuum did not answer on the local network. Check that it is on and that the IP address in the integration is right."
+    },
+    "verification_required": {
+      "message": "Xiaomi asked to verify the account to log in again. Open the re-authentication in Settings to continue."
+    }
+  },
+  "issues": {
+    "device_not_found": {
+      "fix_flow": {
+        "error": {
+          "cannot_connect": "Could not reach Xiaomi Cloud. Check Home Assistant's internet connection."
+        },
+        "step": {
+          "confirm_device": {
+            "description": "Xiaomi Cloud lists {name} in the **{server}** region at **{host}**. Submit to use these settings and reload the integration. Entities and options stay as they are.",
+            "title": "Update {name}"
+          },
+          "login_needed": {
+            "description": "The saved Xiaomi Cloud session for {name} no longer works and could not be renewed.\n\nSubmit to log in again; {name} is looked up afterwards.",
+            "title": "Log in to Xiaomi Cloud again"
+          },
+          "lookup_failed": {
+            "description": "Looking up {name} in Xiaomi Cloud failed. Submit to try again.",
+            "title": "Could not reach Xiaomi Cloud"
+          },
+          "not_in_account": {
+            "description": "No Xiaomi Cloud region of the logged-in account lists {name}. It may have been removed from the account or added to another one.\n\nSubmit to log in with the account that has the vacuum.",
+            "title": "{name} is not in this Xiaomi account"
+          },
+          "select_region": {
+            "data": {
+              "server": "Region"
+            },
+            "description": "Xiaomi Cloud lists {name} in more than one region and can't tell which one it uses. Pick the region your Xiaomi Home app is set to; the IP address the vacuum reports in each region is shown next to it. Submitting saves that region with its IP address and token and reloads the integration. Entities and options stay as they are.",
+            "title": "Pick the region of {name}"
+          },
+          "settings_match": {
+            "description": "{name} is in the configured region ({server}) at {host}, so the settings are not the problem. Xiaomi has no map to hand out yet: open the map in the Xiaomi Home app once, or let the vacuum finish a cleaning, then wait for the next update. Submit to close this.",
+            "title": "{name} is set up correctly"
+          },
+          "vacuum": {
+            "data": {
+              "host": "IP address",
+              "token": "Token"
+            },
+            "description": "Enter the IP address and token of {name}. The values filled in come from Xiaomi Cloud when it could be reached, otherwise they are the stored ones.",
+            "title": "Vacuum address and token"
+          },
+          "vacuum_offline": {
+            "description": "{name} is set up correctly (region {server}, address {host}), but Xiaomi Cloud lists it as offline. Home Assistant may still reach it on your local network, but the map only comes through Xiaomi Cloud, and an offline vacuum can't upload one.\n\nCheck that the vacuum is connected to Wi-Fi and that your network lets it reach the internet, then restart the vacuum (switch it off and on again). Once the Xiaomi Home app shows it online, the map comes back with the next update and this issue goes away by itself. Submit to close this.",
+            "title": "Xiaomi Cloud reports {name} offline"
+          }
+        }
+      },
+      "title": "{name} is not in the {server} Xiaomi Cloud region"
+    },
+    "map_download_failing": {
+      "fix_flow": {
+        "error": {
+          "cannot_connect": "Could not reach Xiaomi Cloud. Check Home Assistant's internet connection."
+        },
+        "step": {
+          "confirm_device": {
+            "description": "Xiaomi Cloud lists {name} in the **{server}** region at **{host}**. Submit to use these settings and reload the integration. Entities and options stay as they are.",
+            "title": "Update {name}"
+          },
+          "login_needed": {
+            "description": "The saved Xiaomi Cloud session for {name} no longer works and could not be renewed.\n\nSubmit to log in again; {name} is looked up afterwards.",
+            "title": "Log in to Xiaomi Cloud again"
+          },
+          "lookup_failed": {
+            "description": "Looking up {name} in Xiaomi Cloud failed. Submit to try again.",
+            "title": "Could not reach Xiaomi Cloud"
+          },
+          "not_in_account": {
+            "description": "No Xiaomi Cloud region of the logged-in account lists {name}. It may have been removed from the account or added to another one.\n\nSubmit to log in with the account that has the vacuum.",
+            "title": "{name} is not in this Xiaomi account"
+          },
+          "select_region": {
+            "data": {
+              "server": "Region"
+            },
+            "description": "Xiaomi Cloud lists {name} in more than one region and can't tell which one it uses. Pick the region your Xiaomi Home app is set to; the IP address the vacuum reports in each region is shown next to it. Submitting saves that region with its IP address and token and reloads the integration. Entities and options stay as they are.",
+            "title": "Pick the region of {name}"
+          },
+          "settings_match": {
+            "description": "{name} is in the configured region ({server}) at {host}, so the settings are not the problem. Xiaomi has no map to hand out yet: open the map in the Xiaomi Home app once, or let the vacuum finish a cleaning, then wait for the next update. Submit to close this.",
+            "title": "{name} is set up correctly"
+          },
+          "vacuum": {
+            "data": {
+              "host": "IP address",
+              "token": "Token"
+            },
+            "description": "Enter the IP address and token of {name}. The values filled in come from Xiaomi Cloud when it could be reached, otherwise they are the stored ones.",
+            "title": "Vacuum address and token"
+          },
+          "vacuum_offline": {
+            "description": "{name} is set up correctly (region {server}, address {host}), but Xiaomi Cloud lists it as offline. Home Assistant may still reach it on your local network, but the map only comes through Xiaomi Cloud, and an offline vacuum can't upload one.\n\nCheck that the vacuum is connected to Wi-Fi and that your network lets it reach the internet, then restart the vacuum (switch it off and on again). Once the Xiaomi Home app shows it online, the map comes back with the next update and this issue goes away by itself. Submit to close this.",
+            "title": "Xiaomi Cloud reports {name} offline"
+          }
+        }
+      },
+      "title": "The map of {name} cannot be downloaded"
+    },
+    "map_encrypted": {
+      "description": "Xiaomi Cloud sends the map of {name} ({model}) encrypted, and this integration doesn't know yet how to decrypt maps of this model, so Home Assistant can't show it. Nothing in Home Assistant or the Xiaomi Home app changes this, and your configuration is fine.\n\nSupport for the model needs an update of the integration. To help, open [the integration's issue tracker]({issues_url}) and look for {model}, or open an issue with the model name. This issue goes away by itself with the first map that can be read.",
+      "title": "The map of {name} can't be decrypted yet"
+    },
+    "map_format_upgrade": {
+      "fix_flow": {
+        "step": {
+          "confirm": {
+            "description": "This version reads {model} maps in the {detected_api} format. {name} was added before that and is still set to unsupported.\n\nSelect **Submit** to switch it to the {detected_api} map format and reload the integration. Your entities, options and login stay as they are.",
+            "title": "Show the map of {name}"
+          }
+        }
+      },
+      "title": "{name}: its map can now be shown"
+    },
+    "map_saving_disabled": {
+      "description": "{name} reports that map saving is turned off, so Xiaomi Cloud has no map for Home Assistant to download.\n\nTurn on map saving in the Xiaomi Home app: open {name} there and switch on map saving in its settings. This issue goes away by itself with the next map.",
+      "title": "Map saving is turned off on {name}"
+    },
+    "vacuum_token": {
+      "fix_flow": {
+        "error": {
+          "cannot_connect": "Could not reach Xiaomi Cloud. Check Home Assistant's internet connection."
+        },
+        "step": {
+          "confirm_device": {
+            "description": "Xiaomi Cloud lists {name} in the **{server}** region at **{host}**. Submit to use these settings and reload the integration. Entities and options stay as they are.",
+            "title": "Update {name}"
+          },
+          "login_needed": {
+            "description": "The saved Xiaomi Cloud session for {name} no longer works and could not be renewed.\n\nSubmit to log in again; {name} is looked up afterwards.",
+            "title": "Log in to Xiaomi Cloud again"
+          },
+          "lookup_failed": {
+            "description": "Looking up {name} in Xiaomi Cloud failed. Submit to try again.",
+            "title": "Could not reach Xiaomi Cloud"
+          },
+          "not_in_account": {
+            "description": "No Xiaomi Cloud region of the logged-in account lists {name}. It may have been removed from the account or added to another one.\n\nSubmit to log in with the account that has the vacuum.",
+            "title": "{name} is not in this Xiaomi account"
+          },
+          "select_region": {
+            "data": {
+              "server": "Region"
+            },
+            "description": "Xiaomi Cloud lists {name} in more than one region and can't tell which one it uses. Pick the region your Xiaomi Home app is set to; the IP address the vacuum reports in each region is shown next to it. Submitting saves that region with its IP address and token and reloads the integration. Entities and options stay as they are.",
+            "title": "Pick the region of {name}"
+          },
+          "settings_match": {
+            "description": "{name} is in the configured region ({server}) at {host}, so the settings are not the problem. Xiaomi has no map to hand out yet: open the map in the Xiaomi Home app once, or let the vacuum finish a cleaning, then wait for the next update. Submit to close this.",
+            "title": "{name} is set up correctly"
+          },
+          "vacuum": {
+            "data": {
+              "host": "IP address",
+              "token": "Token"
+            },
+            "description": "Enter the IP address and token of {name}. The values filled in come from Xiaomi Cloud when it could be reached, otherwise they are the stored ones.",
+            "title": "Vacuum address and token"
+          },
+          "vacuum_offline": {
+            "description": "{name} is set up correctly (region {server}, address {host}), but Xiaomi Cloud lists it as offline. Home Assistant may still reach it on your local network, but the map only comes through Xiaomi Cloud, and an offline vacuum can't upload one.\n\nCheck that the vacuum is connected to Wi-Fi and that your network lets it reach the internet, then restart the vacuum (switch it off and on again). Once the Xiaomi Home app shows it online, the map comes back with the next update and this issue goes away by itself. Submit to close this.",
+            "title": "Xiaomi Cloud reports {name} offline"
+          }
+        }
+      },
+      "title": "{name} refuses the stored token"
+    },
+    "vacuum_unreachable": {
+      "fix_flow": {
+        "error": {
+          "cannot_connect": "Could not reach Xiaomi Cloud. Check Home Assistant's internet connection."
+        },
+        "step": {
+          "confirm_device": {
+            "description": "Xiaomi Cloud lists {name} in the **{server}** region at **{host}**. Submit to use these settings and reload the integration. Entities and options stay as they are.",
+            "title": "Update {name}"
+          },
+          "login_needed": {
+            "description": "The saved Xiaomi Cloud session for {name} no longer works and could not be renewed.\n\nSubmit to log in again; {name} is looked up afterwards.",
+            "title": "Log in to Xiaomi Cloud again"
+          },
+          "lookup_failed": {
+            "description": "Looking up {name} in Xiaomi Cloud failed. Submit to try again.",
+            "title": "Could not reach Xiaomi Cloud"
+          },
+          "not_in_account": {
+            "description": "No Xiaomi Cloud region of the logged-in account lists {name}. It may have been removed from the account or added to another one.\n\nSubmit to log in with the account that has the vacuum.",
+            "title": "{name} is not in this Xiaomi account"
+          },
+          "select_region": {
+            "data": {
+              "server": "Region"
+            },
+            "description": "Xiaomi Cloud lists {name} in more than one region and can't tell which one it uses. Pick the region your Xiaomi Home app is set to; the IP address the vacuum reports in each region is shown next to it. Submitting saves that region with its IP address and token and reloads the integration. Entities and options stay as they are.",
+            "title": "Pick the region of {name}"
+          },
+          "settings_match": {
+            "description": "{name} is in the configured region ({server}) at {host}, so the settings are not the problem. Xiaomi has no map to hand out yet: open the map in the Xiaomi Home app once, or let the vacuum finish a cleaning, then wait for the next update. Submit to close this.",
+            "title": "{name} is set up correctly"
+          },
+          "vacuum": {
+            "data": {
+              "host": "IP address",
+              "token": "Token"
+            },
+            "description": "{name} has not answered at {host} for 5 minutes, so Home Assistant can't tell when it cleans. Its IP address or token may have changed (new router lease, reset, re-pairing in the Xiaomi Home app).\n\nEnter its IP address and token. The values filled in come from Xiaomi Cloud when it could be reached, otherwise they are the stored ones. If they are already right, check that the vacuum is on and on the same network as Home Assistant; this goes away by itself once it answers. If Home Assistant can't reach the vacuum on purpose (another network or VLAN), close this window and choose Ignore on the repair.",
+            "title": "Vacuum address and token"
+          },
+          "vacuum_offline": {
+            "description": "{name} is set up correctly (region {server}, address {host}), but Xiaomi Cloud lists it as offline. Home Assistant may still reach it on your local network, but the map only comes through Xiaomi Cloud, and an offline vacuum can't upload one.\n\nCheck that the vacuum is connected to Wi-Fi and that your network lets it reach the internet, then restart the vacuum (switch it off and on again). Once the Xiaomi Home app shows it online, the map comes back with the next update and this issue goes away by itself. Submit to close this.",
+            "title": "Xiaomi Cloud reports {name} offline"
+          }
+        }
+      },
+      "title": "{name} does not answer on the local network"
+    },
+    "wrong_map_format": {
+      "fix_flow": {
+        "step": {
+          "confirm": {
+            "description": "The map of {name} ({model}) could not be read in the {used_api} map format. This model uses the {detected_api} format.\n\nSelect **Submit** to switch to the {detected_api} map format and reload the integration. Your entities, options and login stay as they are.",
+            "title": "Switch {name} to the {detected_api} map format"
+          }
+        }
+      },
+      "title": "{name}: the map cannot be read in the {used_api} map format"
+    }
+  },
   "options": {
     "error": {
       "left_and_right_sum_over_100": "Sum of left and right trims is above 100%",
@@ -591,12 +901,16 @@
       },
       "image_config": {
         "data": {
+          "fit_to_explored": "Fit to the explored area",
           "rotate": "Rotate",
           "scale": "Scale",
           "trim_bottom": "Trim - bottom",
           "trim_left": "Trim - left",
           "trim_right": "Trim - right",
           "trim_top": "Trim - top"
+        },
+        "data_description": {
+          "fit_to_explored": "Crop the map to the part the vacuum has explored and enlarge it, with the icons and room names. The trims and scale above still apply when they cut more or enlarge more."
         },
         "description": "Choose image configuration."
       },

@@ -1,33 +1,109 @@
-"""The coordinator, which refreshes the map on a schedule and redraws it between."""
+"""Setup and the coordinator: which connector errors ask for re-authentication."""
 
-from unittest.mock import AsyncMock, MagicMock, patch
+from __future__ import annotations
+
+from unittest.mock import MagicMock
 
 import pytest
+from homeassistant.config_entries import SOURCE_REAUTH, ConfigEntryState
 from homeassistant.core import HomeAssistant
+from pytest_homeassistant.common import MockConfigEntry
 
-from custom_components.robot_vacuum_map.coordinator import (
-    XiaomiCloudMapExtractorDataUpdateCoordinator,
+from custom_components.robot_vacuum_map.config_flow import XiaomiCloudMapExtractorFlowHandler
+from custom_components.robot_vacuum_map.connector.utils.exceptions import (
+    CaptchaRequiredException,
+    FailedLoginException,
+    FailedMapDownloadException,
+    FailedMapParseException,
+    InvalidCredentialsException,
+    TwoFactorAuthRequiredException,
 )
+from custom_components.robot_vacuum_map.const import DOMAIN
+
+from .const import ENTRY_DATA, MAC
 
 
-@pytest.mark.parametrize("redrawn", [True, False])
-async def test_redraws_without_putting_the_next_refresh_off(
-    hass: HomeAssistant, redrawn: bool
+def _entry(hass: HomeAssistant) -> MockConfigEntry:
+    flow = XiaomiCloudMapExtractorFlowHandler
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        unique_id=MAC,
+        title="Living room vacuum",
+        data=ENTRY_DATA,
+        options={
+            "image_config": flow._default_image_config(),
+            "colors": flow._default_colors(),
+            "room_colors": {},
+            "drawables": ["charger", "path"],
+            "sizes": {},
+            "texts": [],
+        },
+    )
+    entry.add_to_hass(hass)
+    return entry
+
+
+async def test_setup_and_unload(hass: HomeAssistant, map_connector: MagicMock) -> None:
+    entry = _entry(hass)
+
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+
+    assert entry.state is ConfigEntryState.LOADED
+    map_connector.get_data.assert_awaited()
+    assert hass.states.get("image.living_room_vacuum_live_map") is not None
+
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    assert entry.state is ConfigEntryState.NOT_LOADED
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        FailedLoginException(),
+        InvalidCredentialsException(),
+        TwoFactorAuthRequiredException("https://2fa", {}, "context"),
+        CaptchaRequiredException("https://captcha", b"png"),
+        # A missing vacuum or a refused vacuum token is not a login problem: they become a Repairs
+        # issue after a few updates (tests/test_persistent_failure_repairs.py).
+    ],
+    ids=lambda error: type(error).__name__,
+)
+async def test_auth_errors_start_reauth(hass: HomeAssistant, map_connector: MagicMock, error: Exception) -> None:
+    map_connector.get_data.side_effect = error
+    entry = _entry(hass)
+
+    await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+
+    assert entry.state is ConfigEntryState.SETUP_ERROR
+    flows = hass.config_entries.flow.async_progress_by_handler(DOMAIN)
+    assert [flow["context"]["source"] for flow in flows] == [SOURCE_REAUTH]
+
+
+@pytest.mark.parametrize(
+    "error", [FailedMapDownloadException(), FailedMapParseException()], ids=lambda error: type(error).__name__
+)
+async def test_map_errors_retry_without_reauth(
+    hass: HomeAssistant, map_connector: MagicMock, error: Exception
 ) -> None:
-    """The robot moves every couple of seconds, and the downloads keep their pace.
+    map_connector.get_data.side_effect = error
+    entry = _entry(hass)
 
-    A coordinator reschedules its refresh whenever it is handed new data, so a
-    redraw that did would hold the downloads off for as long as the robot moved.
-    """
-    connector = MagicMock(redraw=AsyncMock(return_value=redrawn))
-    coordinator = XiaomiCloudMapExtractorDataUpdateCoordinator(hass, connector)
-    listener = MagicMock()
-    remove_listener = coordinator.async_add_listener(listener)
+    await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
 
-    with patch.object(coordinator, "_schedule_refresh") as schedule_refresh:
-        coordinator.async_redraw(MagicMock())
-        await hass.async_block_till_done()
-    remove_listener()
+    assert entry.state is ConfigEntryState.SETUP_RETRY
+    assert hass.config_entries.flow.async_progress_by_handler(DOMAIN) == []
 
-    assert listener.called is redrawn
-    schedule_refresh.assert_not_called()
+
+async def test_entry_without_device_id_asks_for_reauth(hass: HomeAssistant, map_connector: MagicMock) -> None:
+    """Entries imported from YAML have no cloud device id until the user logs in."""
+    entry = _entry(hass)
+    hass.config_entries.async_update_entry(entry, data={**ENTRY_DATA, "device_id": None})
+
+    await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+
+    assert entry.state is ConfigEntryState.SETUP_ERROR
+    map_connector.get_data.assert_not_awaited()

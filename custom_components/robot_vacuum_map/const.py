@@ -7,22 +7,18 @@ NAME: Final = "Robot Vacuum Map"
 
 DOMAIN: Final = "robot_vacuum_map"
 
+
 PLATFORMS: list[Platform] = [
+    Platform.BINARY_SENSOR,
+    Platform.BUTTON,
     Platform.CAMERA,
     Platform.IMAGE,
     Platform.SENSOR,
-    Platform.BINARY_SENSOR,
-    Platform.BUTTON,
     Platform.SWITCH,
 ]
 
 CONTENT_TYPE: Final = "image/png"
 DEFAULT_UPDATE_INTERVAL: Final = timedelta(seconds=10)
-
-# How much larger than the cloud map's grid a new entry draws the map, with the
-# elements' sizes multiplied to match, so each keeps its size against the map.
-# At 4 the S20+'s 144 x 245 grid comes out 576 x 980.
-DEFAULT_IMAGE_SCALE: Final = 4
 
 CONF_USED_MAP_API: Final = "used_map_api"
 CONF_SERVER: Final = "server"
@@ -37,6 +33,9 @@ CONF_IMAGE_CONFIG_TRIM_LEFT: Final = "trim_left"
 CONF_IMAGE_CONFIG_TRIM_RIGHT: Final = "trim_right"
 CONF_IMAGE_CONFIG_TRIM_TOP: Final = "trim_top"
 CONF_IMAGE_CONFIG_TRIM_BOTTOM: Final = "trim_bottom"
+# Fork-only, Ijai maps: crop to the explored area and zoom (upstream PR #794). Entries written
+# before it lack the key, which means off.
+CONF_IMAGE_CONFIG_FIT_TO_EXPLORED: Final = "fit_to_explored"
 
 CONF_COLORS: Final = "colors"
 
