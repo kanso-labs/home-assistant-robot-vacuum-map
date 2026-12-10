@@ -22,8 +22,8 @@ from custom_components.robot_vacuum_map.connector.utils.exceptions import (
     FailedMapParseException,
 )
 from custom_components.robot_vacuum_map.connector.vacuums.base.model import VacuumApi, VacuumConfig
+from .entries import make_device
 
-from .conftest import make_device
 
 MODELS = {
     VacuumApi.ROBOROCK: "roborock.vacuum.s5",

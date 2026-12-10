@@ -18,9 +18,9 @@ from custom_components.robot_vacuum_map.connector import XiaomiCloudMapExtractor
 from custom_components.robot_vacuum_map.connector.vacuums.vacuum_ijai import IjaiCloudVacuum
 from custom_components.robot_vacuum_map.const import DOMAIN
 
-from .conftest import make_device
 from .const import ENTRY_DATA, MAC
 from .original_entries import OPTIONS
+from .entries import make_device
 
 IJAI_DATA = {**ENTRY_DATA, "model": "ijai.vacuum.v3", "used_map_api": "IJAI"}
 # The image options v3.0.0-alpha-24 (688fe3e) writes: no fit option.

@@ -22,9 +22,8 @@ from custom_components.robot_vacuum_map.config_flow import XiaomiCloudMapExtract
 from custom_components.robot_vacuum_map.const import DOMAIN
 from custom_components.robot_vacuum_map.issues import DATA_FAILURES, VACUUM_UNREACHABLE
 
-from .conftest import make_device
 from .const import ENTRY_DATA, HOST, MAC, PASSWORD, TOKEN, USERNAME
-from .test_config_flow import OPTIONS
+from .entries import make_device, OPTIONS
 
 ROBOROCK_DATA = {**ENTRY_DATA, "model": "roborock.vacuum.s5", "used_map_api": "ROBOROCK"}
 OTHER_HOST = "192.168.1.77"
