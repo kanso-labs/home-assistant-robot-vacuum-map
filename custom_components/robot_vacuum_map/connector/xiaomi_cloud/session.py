@@ -60,7 +60,7 @@ class XiaomiCloudConnectorConfig:
     # Set when a background login ran into something only the user can resolve (a captcha, identity
     # verification, a wrong password): setup then starts reauth without asking Xiaomi again.
     needs_user: str | None = None
-    verification_url: str | None = None
+    verification_url: str | None = field(default=None, repr=False)
 
     @classmethod
     def from_dict(

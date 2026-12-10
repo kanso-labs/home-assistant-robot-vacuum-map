@@ -20,6 +20,7 @@ from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers.aiohttp_client import async_create_clientsession
+from homeassistant.helpers.device_registry import format_mac
 from vacuum_map_parser_base.config.color import ColorsPalette, SupportedColor
 from vacuum_map_parser_base.config.drawable import Drawable
 from vacuum_map_parser_base.config.image_config import ImageConfig, TrimConfig
@@ -50,7 +51,7 @@ from .const import (
 )
 from .coordinator import XiaomiCloudMapExtractorDataUpdateCoordinator
 from .issues import async_check_format_upgrade, async_clear_entry_state, async_warn_unknown_format, issue_ids
-from .store import restore_connector_config, save_connector_config
+from .store import remove_connector_config, restore_connector_config, save_connector_config
 from .types import XiaomiCloudMapExtractorConfigEntry, XiaomiCloudMapExtractorRuntimeData
 from .unique_id import async_fill_unique_id
 from .xiaomi_home import XiaomiHomeProperties, xiaomi_home_device_id
@@ -133,6 +134,14 @@ async def async_remove_entry(hass: HomeAssistant, entry: XiaomiCloudMapExtractor
     async_clear_entry_state(hass, entry.entry_id)
     for issue_id in issue_ids(entry.entry_id):
         ir.async_delete_issue(hass, DOMAIN, issue_id)
+    mac = entry.data.get(CONF_MAC)
+    if mac and not any(
+        other.data.get(CONF_MAC) and format_mac(other.data[CONF_MAC]) == format_mac(mac)
+        for other in hass.config_entries.async_entries(DOMAIN)
+        if other.entry_id != entry.entry_id
+    ):
+        # The stored session holds the password and session tokens; it must not outlive the entry.
+        await remove_connector_config(hass, mac)
 
 
 async def async_reload_entry(hass: HomeAssistant, entry: XiaomiCloudMapExtractorConfigEntry) -> None:
