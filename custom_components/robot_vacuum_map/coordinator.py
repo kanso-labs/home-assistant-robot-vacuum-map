@@ -6,7 +6,7 @@ from miio import DeviceException
 
 from aiohttp import ClientError
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant
+from homeassistant.core import Event, EventStateChangedData, HomeAssistant, callback
 from homeassistant.exceptions import ConfigEntryAuthFailed, HomeAssistantError
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
@@ -147,6 +147,21 @@ class XiaomiCloudMapExtractorDataUpdateCoordinator(DataUpdateCoordinator[XiaomiC
             async_check_map_format(self.hass, self.config_entry, data.status)
             async_report_update(self.hass, self.config_entry, data)
         return data
+
+    @callback
+    def async_redraw(self: Self, _: Event[EventStateChangedData]) -> None:
+        """Draw the map again from its last download, for a robot Xiaomi Home reports moved (xiaomi_home.py)."""
+        self.hass.async_create_background_task(self._async_redraw(), f"{DOMAIN} redraw")
+
+    async def _async_redraw(self: Self) -> None:
+        """Hand a redrawn map to the entities directly.
+
+        `async_set_updated_data` would put the next refresh off each time, and the downloads would stop
+        while the robot kept moving.
+        """
+        if (data := await self.connector.redraw()) is not None:
+            self.data = data
+            self.async_update_listeners()
 
     async def force_update_data(self) -> None:
         self.connector.force_refresh()

@@ -12,7 +12,7 @@ from vacuum_map_parser_base.config.size import Sizes
 from vacuum_map_parser_base.config.text import Text
 from vacuum_map_parser_base.map_data import MapData
 
-from .vacuums.base.model import VacuumApi
+from .vacuums.base.model import LiveProperties, VacuumApi
 from .utils.dict_operations import as_dict_of_dict
 from .utils.list_operations import as_list_of_dict
 
@@ -49,6 +49,8 @@ class XiaomiCloudMapExtractorConnectorConfiguration:
     sizes: Sizes
     texts: list[Text]
     fit_to_explored: bool = False
+    # Where the vacuum's live properties are read before it is asked: Xiaomi Home (xiaomi_home.py).
+    live_properties: LiveProperties | None = None
 
 
 @dataclass
