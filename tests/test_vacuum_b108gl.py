@@ -205,6 +205,26 @@ async def test_draws_the_map_again_when_only_the_areas_changed() -> None:
     assert cloud.downloaded() == ["3"]
 
 
+async def test_asks_the_lan_once_per_update_while_the_vacuum_is_off_it() -> None:
+    """Off the LAN, the state comes from the cloud, and 2-11 and 2-12 are not asked for a second timeout."""
+    properties = {
+        (2, 1): SWEEPING,
+        (7, 1): json.dumps({"index": 1, "obj_name": f"{USER_ID}/{DEVICE_ID}/3"}),
+        (2, 11): RESTRICTED["properties"]["2-11"],
+        (2, 12): RESTRICTED["properties"]["2-12"],
+    }
+    lan = FakeLanVacuum(B108GL, properties=properties, reachable=False)
+    cloud = Cloud({"3": encrypt_xiaomi_map(json.dumps(RESTRICTED["map"]), B108GL, DEVICE_ID)}, vacuum=lan)
+    vacuum = make_vacuum(cloud)
+
+    with lan_vacuum(lan):
+        map_data, _ = await vacuum.get_map()
+
+    assert [call.command for call in lan.calls].count("get_properties") == 1
+    assert [call["method"] for call in lan.cloud_calls] == ["get_properties"]
+    assert as_lists(map_data.no_go_areas) == RESTRICTED_NO_GO  # the map's own
+
+
 @pytest.mark.parametrize(
     "areas",
     [

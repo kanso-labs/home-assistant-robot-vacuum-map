@@ -225,10 +225,15 @@ class ExtendedXiaomiCloudVacuum(XiaomiCloudVacuum):
             and (index := cloud_object_index(state.get(prop))) is not None
         }
         self._downloads = {name: kept for name, kept in self._downloads.items() if name in self._indexes}
-        try:
-            regions = await self._read_lan([self._s20.areas, self._s20.walls])
-        except DeviceException:
-            regions = {}  # the map's own areas and walls stand
+        regions_properties = [self._s20.areas, self._s20.walls]
+        if self._state_source != "lan":
+            # The vacuum just failed to answer on the LAN: asking again would wait out a second timeout.
+            regions = self._from_xiaomi_home(regions_properties)
+        else:
+            try:
+                regions = await self._read_lan(regions_properties)
+            except DeviceException:
+                regions = {}  # the map's own areas and walls stand
         self._areas, self._walls = regions.get(self._s20.areas), regions.get(self._s20.walls)
         return state
 
