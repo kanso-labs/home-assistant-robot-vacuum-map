@@ -22,7 +22,6 @@ from homeassistant.setup import async_setup_component
 from miio.exceptions import DeviceException
 from pytest_homeassistant.common import MockConfigEntry
 
-from custom_components.robot_vacuum_map.config_flow import XiaomiCloudMapExtractorFlowHandler
 from custom_components.robot_vacuum_map.connector.model import (
     XiaomiCloudMapExtractorConnectorStatus as Status,
 )
@@ -36,6 +35,7 @@ from custom_components.robot_vacuum_map.connector.utils.exceptions import (
 )
 from custom_components.robot_vacuum_map.const import DOMAIN
 from custom_components.robot_vacuum_map.issues import FAILURE_THRESHOLD, LAN_UNREACHABLE_UPDATES
+from custom_components.robot_vacuum_map.defaults import default_colors, default_image_config
 from custom_components.robot_vacuum_map.store import (
     restore_connector_config,
     save_connector_config,
@@ -77,15 +77,14 @@ def cloud() -> Generator[FakeXiaomiCloud]:
 async def _unloaded_entry(
     hass: HomeAssistant, cloud: FakeXiaomiCloud, *, title: str = "Viomi V8", **data
 ) -> MockConfigEntry:
-    flow = XiaomiCloudMapExtractorFlowHandler
     entry = MockConfigEntry(
         domain=DOMAIN,
         unique_id=MAC,
         title=title,
         data={**ENTRY, **data},
         options={
-            "image_config": flow._default_image_config(),
-            "colors": flow._default_colors(),
+            "image_config": default_image_config(),
+            "colors": default_colors(),
             "room_colors": {},
             "drawables": ["charger", "path"],
             "sizes": {},

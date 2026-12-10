@@ -618,6 +618,9 @@
     "vacuum_not_in_region": {
       "message": "The vacuum was not found in the configured Xiaomi Cloud region. If this continues, Settings → Repairs offers to look it up."
     },
+    "vacuum_not_looked_up": {
+      "message": "The vacuum, set up from YAML, has not been found in Xiaomi Cloud yet. Open the re-authentication in Settings to log in once; Home Assistant then looks it up."
+    },
     "vacuum_token_refused": {
       "message": "The vacuum refused the stored token. If this continues, Settings → Repairs offers to update it."
     },

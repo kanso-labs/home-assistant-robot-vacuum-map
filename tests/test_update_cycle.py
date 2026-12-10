@@ -42,7 +42,6 @@ from pytest_homeassistant.common import (
 from pytest_homeassistant.components.diagnostics import get_diagnostics_for_config_entry
 from pytest_homeassistant.typing import ClientSessionGenerator
 
-from custom_components.robot_vacuum_map.config_flow import XiaomiCloudMapExtractorFlowHandler
 from custom_components.robot_vacuum_map.connector.vacuums.base.vacuum_base import (
     BaseXiaomiCloudVacuum,
 )
@@ -63,6 +62,7 @@ from custom_components.robot_vacuum_map.const import (
     DOMAIN,
 )
 from custom_components.robot_vacuum_map.issues import FAILURE_THRESHOLD, LAN_UNREACHABLE_UPDATES
+from custom_components.robot_vacuum_map.defaults import default_colors, default_image_config
 
 from .conftest import TRANSLATIONS
 from .const import ENTRY_DATA, HOST, MAC, TOKEN
@@ -309,7 +309,6 @@ class AsyncVacuum:
         self.home = home
         # What Home Assistant showed for each failed update ("Failed to update", the entity's error).
         self.failure_messages: list[str] = []
-        flow = XiaomiCloudMapExtractorFlowHandler
         self.entry = MockConfigEntry(
             domain=DOMAIN,
             unique_id=MAC,
@@ -322,8 +321,8 @@ class AsyncVacuum:
                 CONF_SERVER: "de",
             },
             options={
-                "image_config": flow._default_image_config(),
-                "colors": flow._default_colors(),
+                "image_config": default_image_config(),
+                "colors": default_colors(),
                 "room_colors": {},
                 "drawables": drawables or ["charger", "path"],
                 "sizes": {},

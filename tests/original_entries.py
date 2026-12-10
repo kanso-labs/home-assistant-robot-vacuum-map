@@ -6,11 +6,11 @@ Values are made up.
 
 from __future__ import annotations
 
-from custom_components.robot_vacuum_map.config_flow import XiaomiCloudMapExtractorFlowHandler
+from custom_components.robot_vacuum_map.defaults import default_colors, default_image_config
 
 OPTIONS = {
-    "image_config": XiaomiCloudMapExtractorFlowHandler._default_image_config(),
-    "colors": XiaomiCloudMapExtractorFlowHandler._default_colors(),
+    "image_config": default_image_config(),
+    "colors": default_colors(),
     "room_colors": {"16": [10, 20, 30, 255]},
     "drawables": ["charger", "path", "room_names"],
     "sizes": {"charger_radius": 6},
