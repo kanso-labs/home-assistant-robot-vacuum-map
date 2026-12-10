@@ -175,11 +175,14 @@ def cloud_connector() -> Generator[MagicMock]:
 
 @pytest.fixture
 def no_store() -> Generator[AsyncMock]:
-    """Skip persisting the cloud session; the flow tests do not read it back."""
-    with patch(
-        "custom_components.robot_vacuum_map.flow.vacuum.save_connector_config",
-        new=AsyncMock(),
-    ) as save:
+    """Skip persisting the cloud session; the flow tests do not read it back.
+
+    New setup saves it in flow/vacuum.py, reauth in flow/reauth.py: one mock sees both."""
+    save = AsyncMock()
+    with (
+        patch("custom_components.robot_vacuum_map.flow.vacuum.save_connector_config", new=save),
+        patch("custom_components.robot_vacuum_map.flow.reauth.save_connector_config", new=save),
+    ):
         yield save
 
 

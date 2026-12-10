@@ -27,3 +27,6 @@ class FlowBase(ConfigFlow):
         self._qr_error: str | None = None
         self._devices_error: str = "cannot_connect"
         self._reauth_issue: AuthIssue | None = None
+        self._reauth_cloud_values: dict[str, str] = {}
+        self._preselected_vacuum: XiaomiCloudDeviceInfo | None = None
+        self._reconfigure_values: dict[str, str] | None = None
