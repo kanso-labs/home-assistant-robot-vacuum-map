@@ -34,6 +34,7 @@ from .errors import device_list_error
 from ..connector.vacuums.base.model import VacuumApi
 from ..connector.xiaomi_cloud.connector import XiaomiCloudDeviceInfo, pick_listing
 from ..const import (
+    DEFAULT_IMAGE_SCALE,
     CONF_USED_MAP_API,
     CONF_SERVER,
     CONF_COLORS,
@@ -225,7 +226,7 @@ class VacuumSteps(FlowBase):
                                     Drawable.IGNORED_OBSTACLES_WITH_PHOTO,
                                 ]
                             ],
-                            CONF_SIZES: {k.value: v for k, v in Sizes.SIZES.items()},
+                            CONF_SIZES: self._default_sizes(),
                             CONF_TEXTS: [],
                         },
                     )
@@ -274,10 +275,14 @@ class VacuumSteps(FlowBase):
         return None if taken else unique_id
 
     @staticmethod
+    def _default_sizes() -> dict[str, float]:
+        return {k.value: v * DEFAULT_IMAGE_SCALE for k, v in Sizes.SIZES.items()}
+
+    @staticmethod
     def _default_image_config() -> dict[str, float]:
         image_config = ImageConfig()
         return {
-            CONF_IMAGE_CONFIG_SCALE: image_config.scale,
+            CONF_IMAGE_CONFIG_SCALE: DEFAULT_IMAGE_SCALE,
             CONF_IMAGE_CONFIG_ROTATE: image_config.rotate,
             CONF_IMAGE_CONFIG_TRIM_LEFT: image_config.trim.left,
             CONF_IMAGE_CONFIG_TRIM_RIGHT: image_config.trim.right,
