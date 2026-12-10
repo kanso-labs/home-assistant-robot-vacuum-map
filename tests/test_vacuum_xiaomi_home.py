@@ -43,6 +43,8 @@ class FakeXiaomiHome:
             (7, 1): CLEANING[B108GL][(7, 1)],
             (7, 2): CLEANING[B108GL][(7, 2)],
             POSITION: position(300, 200),
+            (2, 11): '{"forbidden_regions":[]}',
+            (2, 12): '{"restricted_walls":[]}',
             **{tuple(int(n) for n in key.split("_")[1:]): value for key, value in values.items()},
         }
 
@@ -130,7 +132,7 @@ async def test_asks_the_vacuum_when_xiaomi_home_cannot_tell() -> None:
 
 
 async def test_draws_the_robot_where_xiaomi_home_reports_it() -> None:
-    """Xiaomi Home's 7-1, 7-2 and 7-4 are used; the vacuum is asked only for its status."""
+    """Xiaomi Home's 7-1, 7-2, 7-4, 2-11 and 2-12 are used; the vacuum is asked only for its status."""
     lan = FakeLanVacuum(B108GL, properties=dict(CLEANING[B108GL]))
     with lan_vacuum(lan):
         vacuum = make_vacuum(cleaning_cloud(B108GL), FakeXiaomiHome(activity=None))
