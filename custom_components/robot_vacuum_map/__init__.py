@@ -31,7 +31,7 @@ from .button import FORCE_UPDATE_KEY
 from .connector import XiaomiCloudMapExtractorConnector
 from .connector.model import XiaomiCloudMapExtractorConnectorConfiguration
 from .connector.xiaomi_cloud.connector import XiaomiCloudConnectorConfig
-from .connector.vacuums.base.model import VacuumApi
+from .connector.vacuums.base.model import VacuumApi, unsupported_cause
 from .const import (
     CONF_SERVER,
     CONF_USED_MAP_API,
@@ -51,7 +51,13 @@ from .const import (
     DOMAIN,
 )
 from .coordinator import XiaomiCloudMapExtractorDataUpdateCoordinator
-from .issues import async_check_format_upgrade, async_clear_entry_state, async_warn_unknown_format, issue_ids
+from .issues import (
+    async_check_format_upgrade,
+    async_check_unsupported,
+    async_clear_entry_state,
+    async_warn_unknown_format,
+    issue_ids,
+)
 from .store import remove_connector_config, restore_connector_config, save_connector_config
 from .types import XiaomiCloudMapExtractorConfigEntry, XiaomiCloudMapExtractorRuntimeData
 from .unique_id import async_fill_unique_id
@@ -91,6 +97,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: XiaomiCloudMapExtractorC
     _async_enable_force_update_button(hass, entry)
     async_warn_unknown_format(hass, entry)
     async_check_format_upgrade(hass, entry)
+    async_check_unsupported(hass, entry)
     xcme_configuration = to_configuration(entry)
     # Xiaomi Home, when it has the same vacuum: its device is the map device's via_device, and its entities
     # tell the vacuum's status and live properties before the vacuum is asked (xiaomi_home.py).
@@ -215,6 +222,7 @@ def to_configuration(entry: XiaomiCloudMapExtractorConfigEntry) -> XiaomiCloudMa
         sizes,
         texts,
         fit_to_explored,
+        unsupported_cause(entry.data[CONF_USED_MAP_API], model),
     )
     return config
 

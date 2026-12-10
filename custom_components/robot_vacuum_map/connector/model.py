@@ -12,7 +12,7 @@ from vacuum_map_parser_base.config.size import Sizes
 from vacuum_map_parser_base.config.text import Text
 from vacuum_map_parser_base.map_data import MapData
 
-from .vacuums.base.model import LiveProperties, VacuumApi
+from .vacuums.base.model import LiveProperties, UnsupportedCause, VacuumApi
 from .utils.dict_operations import as_dict_of_dict
 from .utils.list_operations import as_list_of_dict
 
@@ -32,6 +32,8 @@ class XiaomiCloudMapExtractorConnectorStatus(IntEnum):
     MAP_ENCRYPTED = enum.auto()
     # Xiaomi Cloud did not answer (an outage, a 5xx, a timeout); the last map is kept.
     CLOUD_UNAVAILABLE = enum.auto()
+    # No release reads the configured map format: a placeholder is shown, the cloud is never asked.
+    UNSUPPORTED_MODEL = enum.auto()
 
 
 @dataclass
@@ -54,6 +56,8 @@ class XiaomiCloudMapExtractorConnectorConfiguration:
     fit_to_explored: bool = False
     # Where the vacuum's live properties are read before it is asked: Xiaomi Home (xiaomi_home.py).
     live_properties: LiveProperties | None = None
+    # Why the configured format is UNSUPPORTED (`unsupported_cause`); None for a readable format.
+    unsupported_cause: UnsupportedCause | None = None
 
 
 def _utc_iso(moment: datetime | None) -> str | None:

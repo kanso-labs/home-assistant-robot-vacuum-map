@@ -612,6 +612,9 @@
     "unexpected_error": {
       "message": "The map update failed unexpectedly. It is retried on the next update; if it keeps happening, report it on the integration's issue tracker with a debug log."
     },
+    "unsupported_model": {
+      "message": "This integration can't show this vacuum's map yet. Settings → Repairs says why and what to do."
+    },
     "vacuum_not_in_region": {
       "message": "The vacuum was not found in the configured Xiaomi Cloud region. If this continues, Settings → Repairs offers to look it up."
     },
@@ -752,6 +755,14 @@
     "map_saving_disabled": {
       "description": "{name} reports that map saving is turned off, so Xiaomi Cloud has no map for Home Assistant to download.\n\nTurn on map saving in the Xiaomi Home app: open {name} there and switch on map saving in its settings. This issue goes away by itself with the next map.",
       "title": "Map saving is turned off on {name}"
+    },
+    "unknown_map_format": {
+      "description": "{name} ({model}) is set to the {stored} map format. It was set by a newer release of this integration or by another fork of the original, and this version can't read it, so Home Assistant shows a placeholder instead of the map.\n\nUpdate this integration to the release that set {stored} (in HACS, or by reinstalling the newer version you used before). Your entities, options and login stay as they are, and this issue goes away by itself once the format is known.",
+      "title": "{name}: map format {stored} is unknown to this version"
+    },
+    "unsupported_model": {
+      "description": "No release of this integration reads {model} maps yet, so Home Assistant shows a placeholder instead of the map of {name}, and the map sensors of this integration stay empty. Controlling the vacuum in Home Assistant and in the Xiaomi Home app is not affected, and nothing in your configuration causes this.\n\nCheck whether {model} is already requested in [the issue tracker]({issues_url}), or [request support for it]({request_url}). When a release adds {model}, its map appears after updating, or Settings → Repairs offers to switch it with one click.",
+      "title": "{name}: {model} isn't supported yet"
     },
     "vacuum_token": {
       "fix_flow": {
