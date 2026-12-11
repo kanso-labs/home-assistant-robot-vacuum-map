@@ -200,7 +200,7 @@ async def test_roborock_validation_library_error(hass: HomeAssistant, cloud_conn
     from unittest.mock import patch
 
     with patch(
-        "custom_components.robot_vacuum_map.flow.vacuum.RoborockVacuum.status",
+        "custom_components.robot_vacuum_map.connector.vacuums.vacuum_roborock.RoborockVacuum.status",
         side_effect=DeviceException("timeout"),
     ):
         result = await hass.config_entries.flow.async_configure(
