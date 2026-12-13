@@ -38,7 +38,7 @@ test = [
   # the pins Home Assistant's own integrations give them, which the manifest
   # names only as minimums. Pillow is absent, as from the manifest, because
   # Home Assistant depends on it itself.
-  "pycryptodome==4.7.0",
+  "pycryptodome==4.8.0",
   "python-miio==0.5.12",
   "vacuum-map-parser-base==0.1.5",
   "vacuum-map-parser-dreame==0.1.3",
