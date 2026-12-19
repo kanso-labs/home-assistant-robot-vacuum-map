@@ -9,7 +9,7 @@ from unittest.mock import MagicMock
 import pytest
 from homeassistant.config_entries import SOURCE_REAUTH, ConfigEntryState
 from homeassistant.core import HomeAssistant
-from pytest_homeassistant.common import MockConfigEntry
+from .harness import MockConfigEntry
 
 from custom_components.robot_vacuum_map.connector.utils.exceptions import (
     CaptchaRequiredException,

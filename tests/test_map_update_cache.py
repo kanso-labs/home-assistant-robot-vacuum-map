@@ -13,7 +13,7 @@ from homeassistant.const import ATTR_ENTITY_ID, EVENT_STATE_CHANGED
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry as er
-from pytest_homeassistant.common import async_capture_events
+from .harness import async_capture_events
 
 from custom_components.robot_vacuum_map.connector import utils as connector_utils
 from custom_components.robot_vacuum_map.connector.utils.exceptions import (

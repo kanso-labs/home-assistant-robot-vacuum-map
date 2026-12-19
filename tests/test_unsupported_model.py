@@ -19,9 +19,9 @@ from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.setup import async_setup_component
-from pytest_homeassistant.common import async_capture_events
-from pytest_homeassistant.components.diagnostics import get_diagnostics_for_config_entry
-from pytest_homeassistant.typing import ClientSessionGenerator
+from .harness import async_capture_events
+from .harness import get_diagnostics_for_config_entry
+from .harness import ClientSessionGenerator
 
 from custom_components.robot_vacuum_map.connector.vacuums.base.model import UnsupportedCause
 from custom_components.robot_vacuum_map.connector.vacuums.vacuum_unsupported import (

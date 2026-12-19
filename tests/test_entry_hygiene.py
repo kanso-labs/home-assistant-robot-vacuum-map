@@ -10,7 +10,7 @@ from __future__ import annotations
 from dataclasses import fields
 from datetime import UTC, datetime
 from typing import Any
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.const import CONF_DEVICE_ID
@@ -18,9 +18,9 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers import entity_registry as er
 from homeassistant.setup import async_setup_component
 from vacuum_map_parser_base.map_data import MapData, Room
-from pytest_homeassistant.common import MockConfigEntry
-from pytest_homeassistant.components.diagnostics import get_diagnostics_for_config_entry
-from pytest_homeassistant.typing import ClientSessionGenerator
+from .harness import MockConfigEntry
+from .harness import get_diagnostics_for_config_entry
+from .harness import ClientSessionGenerator
 
 from custom_components.robot_vacuum_map import to_configuration
 from custom_components.robot_vacuum_map.connector.model import (
@@ -160,11 +160,12 @@ async def test_removing_the_entry_deletes_its_stored_session(
 
 async def test_session_store_is_private(hass: HomeAssistant) -> None:
     """Written with owner-only permissions, like Home Assistant's own credential stores."""
-    from custom_components.robot_vacuum_map.store import session_store
+    from custom_components.robot_vacuum_map import store
 
-    store = session_store(hass, MAC)
-    # Home Assistant 2026.12 keeps the flag on the store's file writer.
-    assert getattr(store, "_io", store)._private is True
+    with patch.object(store, "Store", wraps=store.Store) as created:
+        store.session_store(hass, MAC)
+
+    assert created.call_args.kwargs["private"] is True
 
 
 def test_configuration_objects_do_not_print_secrets() -> None:

@@ -13,7 +13,7 @@ from homeassistant.const import ATTR_ENTITY_ID
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry as er
-from pytest_homeassistant.common import MockConfigEntry
+from .harness import MockConfigEntry
 
 from custom_components.robot_vacuum_map.connector.model import (
     XiaomiCloudMapExtractorConnectorStatus,

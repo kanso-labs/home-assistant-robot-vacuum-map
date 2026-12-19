@@ -10,7 +10,7 @@ import pytest
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
-from pytest_homeassistant.common import MockConfigEntry
+from .harness import MockConfigEntry
 
 from custom_components.robot_vacuum_map.connector.utils.exceptions import (
     CaptchaRequiredException,

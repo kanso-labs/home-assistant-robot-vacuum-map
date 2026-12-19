@@ -18,9 +18,9 @@ from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.update_coordinator import UpdateFailed
 from homeassistant.setup import async_setup_component
 from miio.exceptions import DeviceException
-from pytest_homeassistant.common import MockConfigEntry
-from pytest_homeassistant.components.diagnostics import get_diagnostics_for_config_entry
-from pytest_homeassistant.typing import ClientSessionGenerator
+from .harness import MockConfigEntry
+from .harness import get_diagnostics_for_config_entry
+from .harness import ClientSessionGenerator
 from vacuum_map_parser_base.map_data import MapData
 
 from custom_components.robot_vacuum_map.connector import XiaomiCloudMapExtractorConnector

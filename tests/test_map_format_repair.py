@@ -17,7 +17,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.setup import async_setup_component
-from pytest_homeassistant.common import MockConfigEntry
+from .harness import MockConfigEntry
 
 import custom_components.robot_vacuum_map as integration
 from custom_components.robot_vacuum_map.connector.model import (
