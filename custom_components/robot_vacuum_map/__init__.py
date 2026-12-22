@@ -99,6 +99,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: XiaomiCloudMapExtractorC
     async_warn_unknown_format(hass, entry)
     async_check_format_upgrade(hass, entry)
     async_check_unsupported(hass, entry)
+    settings = entry.data
     xcme_configuration = to_configuration(entry)
     # Xiaomi Home, when it has the same vacuum: its device is the map device's via_device, and its entities
     # tell the vacuum's status and live properties before the vacuum is asked (xiaomi_home.py).
@@ -129,7 +130,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: XiaomiCloudMapExtractorC
         xcme_connector.health.record(
             "cloud_session", "degraded", "stored_session_unreadable", {"error_type": error_type}
         )
-    xcme_update_coordinator = XiaomiCloudMapExtractorDataUpdateCoordinator(hass, xcme_connector, entry)
+    xcme_update_coordinator = XiaomiCloudMapExtractorDataUpdateCoordinator(hass, xcme_connector, entry, settings)
     # Set before the first refresh so a reauth flow started by it can read why it was started.
     entry.runtime_data = XiaomiCloudMapExtractorRuntimeData(xcme_update_coordinator, via_device_id)
     await xcme_update_coordinator.async_config_entry_first_refresh()
