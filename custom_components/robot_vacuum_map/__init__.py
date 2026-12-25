@@ -61,7 +61,7 @@ from .issues import (
 )
 from .store import remove_connector_config, restore_connector_config, save_connector_config
 from .types import XiaomiCloudMapExtractorConfigEntry, XiaomiCloudMapExtractorRuntimeData
-from .unique_id import async_fill_unique_id
+from .unique_id import async_fill_unique_id, async_follow_device_id
 from .xiaomi_home import XiaomiHomeProperties, xiaomi_home_device_id
 
 _LOGGER = logging.getLogger(__name__)
@@ -95,6 +95,7 @@ def _async_enable_force_update_button(
 
 async def async_setup_entry(hass: HomeAssistant, entry: XiaomiCloudMapExtractorConfigEntry) -> bool:
     async_fill_unique_id(hass, entry)
+    async_follow_device_id(hass, entry)
     _async_enable_force_update_button(hass, entry)
     async_warn_unknown_format(hass, entry)
     async_check_format_upgrade(hass, entry)
