@@ -608,7 +608,7 @@
       "message": "The vacuum has still not uploaded a map to Xiaomi Cloud, and has not for over 30 minutes. Open Settings → Repairs for what to check and try."
     },
     "map_parse_failed": {
-      "message": "The downloaded map could not be read. It is retried on the next update."
+      "message": "The downloaded map could not be read. Home Assistant keeps trying; if this continues, Settings → Repairs says what to do."
     },
     "map_saving_disabled": {
       "message": "Map saving is turned off on the vacuum, so Xiaomi Cloud has no map to download. Turn on map saving in the Xiaomi Home app, in the vacuum's settings; the map comes back on the next update."
@@ -789,6 +789,14 @@
     "map_saving_disabled": {
       "description": "{name} reports that map saving is turned off, so Xiaomi Cloud has no map for Home Assistant to download.\n\nTurn on map saving in the Xiaomi Home app: open {name} there and switch on map saving in its settings. This issue goes away by itself with the next map.",
       "title": "Map saving is turned off on {name}"
+    },
+    "map_unreadable": {
+      "description": "Home Assistant downloads the map of {name} ({model}) from Xiaomi Cloud, but can't read it in the {map_format} map format. If a map was shown before, it stays on screen but is out of date.\n\n1. Update this integration in Settings → Marketplace (in HACS on older Home Assistant) if a newer version is available.\n2. Open the map in the Xiaomi Home app. If it is missing or incomplete there too, let the vacuum finish a cleaning so it uploads a new one.\n3. If the map looks right in the app but still can't be read here, [report it]({report_url}) with the model {model}. That page says what to share. Don't post a map file or the whole diagnostics file in public: they can show the layout of your home.\n\nHome Assistant keeps trying, and this message goes away by itself with the first map it can read.",
+      "title": "The map of {name} can't be read"
+    },
+    "map_unreadable_unknown_model": {
+      "description": "This version doesn't recognise {model}, so it can't tell which map format fits, and the map can't be read in the {map_format} format.\n\nOpen **Reconfigure** on the integration's entry and try the other map formats one at a time. If none shows the map, [request support for {model}]({request_url}). This message goes away by itself with the first map that can be read.",
+      "title": "The map of {name} can't be read in the {map_format} format"
     },
     "unknown_map_format": {
       "description": "{name} ({model}) is set to the {stored} map format. It was set by a newer release of this integration or by another fork of the original, and this version can't read it, so Home Assistant shows a placeholder instead of the map.\n\nTo fix it, either update this integration to the release that set {stored} (in Settings → Marketplace, open this integration, then ⋮ → **Install another version** and pick that release; in HACS on older Home Assistant), or open **Reconfigure** on the integration's entry, where a map format this version reads is already selected, and submit. Your entities, options and login stay as they are, and this issue goes away by itself once the format is known.",
