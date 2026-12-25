@@ -54,6 +54,7 @@ from .const import (
 from .coordinator import XiaomiCloudMapExtractorDataUpdateCoordinator
 from .issues import (
     async_check_format_upgrade,
+    async_check_settings,
     async_check_unsupported,
     async_clear_entry_state,
     async_warn_unknown_format,
@@ -100,6 +101,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: XiaomiCloudMapExtractorC
     async_warn_unknown_format(hass, entry)
     async_check_format_upgrade(hass, entry)
     async_check_unsupported(hass, entry)
+    async_check_settings(hass, entry)
     settings = entry.data
     xcme_configuration = to_configuration(entry)
     # Xiaomi Home, when it has the same vacuum: its device is the map device's via_device, and its entities
