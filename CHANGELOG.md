@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.14.2](https://github.com/kanso-labs/home-assistant-robot-vacuum-map/compare/v0.14.1...v0.14.2) (2026-12-27)
+
+
+### Bug Fixes
+
+* update dependency pycryptodome to v4.8.1 ([#306](https://github.com/kanso-labs/home-assistant-robot-vacuum-map/issues/306)) ([a8629de](https://github.com/kanso-labs/home-assistant-robot-vacuum-map/commit/a8629de848aceb5053cbe582c50b81d8656f0a8d))
+
 ## [0.14.1](https://github.com/kanso-labs/home-assistant-robot-vacuum-map/compare/v0.14.0...v0.14.1) (2026-12-14)
 
 
