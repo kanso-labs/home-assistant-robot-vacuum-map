@@ -353,3 +353,13 @@ the same rule in `tests/ijai_map.py`, which builds synthetic iJai maps that way.
 `tests/log_secrets.py`, which hash a test password with MD5 as Xiaomi's login
 does. A sync from Better that moves these files raises them again; dismiss them
 the same way.
+
+The sync with Better 1.7.0 raised two more, both in tests kept as Better has
+them. #20 is `py/weak-sensitive-data-hashing` in `tests/test_config_flow.py`,
+the same MD5 of a test password, dismissed as "Won't fix". #21 is
+`py/incomplete-url-substring-sanitization` in `tests/test_command_region.py`,
+dismissed as "Used in tests": the test only picks which recorded requests to
+check, and its next assertion checks the whole host prefix.
+
+A new alert in shipped code, or under a rule not named here, is a question for
+the account owner and not a dismissal.
