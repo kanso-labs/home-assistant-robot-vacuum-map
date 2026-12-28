@@ -20,7 +20,7 @@ either. [FORK.md](./FORK.md) lists what it does differently from Better.
 
 ## Installation
 
-It needs Home Assistant 2026.3 or later, and [HACS](https://hacs.xyz/).
+It needs Home Assistant 2026.9 or later, and [HACS](https://hacs.xyz/).
 
 [![Open your Home Assistant instance and open this repository in HACS.](https://my.home-assistant.io/badges/hacs_repository.svg)](https://my.home-assistant.io/redirect/hacs_repository/?owner=kanso-labs&repository=home-assistant-robot-vacuum-map&category=integration)
 

@@ -324,6 +324,14 @@ this integration goes through Home Assistant's registries and states alone.
 Since Home Assistant 2026.8 a device belongs to one config entry, so the two
 cannot share a device.
 
+**The minimum Home Assistant, 2026.9, is in `hacs.json` and `README.md`, and no
+check holds it.** It is Better's minimum too. CI tests only the release
+`pyproject.toml` pins, so an older one breaks unseen: the suite passes on
+2026.9.0, eight tests fail on 2026.8.0, and on 2026.7.0 setup crashes beside
+Xiaomi Home, because its device registry has no
+`async_get_device_by_identifier`. When a sync brings a newer minimum from
+Better, move both files.
+
 **`except A | B` does not catch anything.** Python raises `TypeError` when it
 matches an exception against a union; only a tuple works. ruff's `B030` reports
 it, and the connector carried one until ruff arrived.
