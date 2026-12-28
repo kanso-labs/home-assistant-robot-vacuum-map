@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.15.0](https://github.com/kanso-labs/home-assistant-robot-vacuum-map/compare/v0.14.2...v0.15.0) (2026-12-28)
+
+
+### Features
+
+* sync with Better Xiaomi Cloud Map Extractor 1.7.0 ([#308](https://github.com/kanso-labs/home-assistant-robot-vacuum-map/issues/308)) ([9351a79](https://github.com/kanso-labs/home-assistant-robot-vacuum-map/commit/9351a79bb51aaea6598367403f86b3980b5ba5e9))
+
+
+### Bug Fixes
+
+* keep a removed vacuum's login out of storage ([#310](https://github.com/kanso-labs/home-assistant-robot-vacuum-map/issues/310)) ([aa1b2e7](https://github.com/kanso-labs/home-assistant-robot-vacuum-map/commit/aa1b2e7e57575c9fabd8b8c6cebe89a5d9ce3fc2))
+
 ## [0.14.2](https://github.com/kanso-labs/home-assistant-robot-vacuum-map/compare/v0.14.1...v0.14.2) (2026-12-27)
 
 
