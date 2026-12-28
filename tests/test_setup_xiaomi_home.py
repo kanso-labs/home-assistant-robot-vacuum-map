@@ -9,7 +9,6 @@ import pytest
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
-from pytest_homeassistant.common import MockConfigEntry
 
 from custom_components import robot_vacuum_map
 from custom_components.robot_vacuum_map.connector import XiaomiCloudMapExtractorConnector
@@ -22,6 +21,7 @@ from custom_components.robot_vacuum_map.coordinator import XiaomiCloudMapExtract
 from custom_components.robot_vacuum_map.xiaomi_home import XIAOMI_HOME_DOMAIN, XiaomiHomeProperties
 
 from .const import ENTRY_DATA, MAC
+from .harness import MockConfigEntry
 from .original_entries import OPTIONS
 
 DEVICE_ID = ENTRY_DATA["device_id"]
@@ -137,8 +137,8 @@ async def test_redraws_without_putting_the_next_refresh_off(hass: HomeAssistant,
 def _extractor(redrawn) -> XiaomiCloudMapExtractorConnector:
     """A connector holding a downloaded map, whose vacuum redraws it as `redrawn`."""
     extractor = XiaomiCloudMapExtractorConnector(MagicMock(), MagicMock(), None)
-    extractor._vacuum_connector = MagicMock()
-    extractor._vacuum_connector.redraw = AsyncMock(return_value=redrawn)
+    extractor._vacuum = MagicMock()
+    extractor._vacuum.redraw = AsyncMock(return_value=redrawn)
     extractor._map_cache.map_data = MagicMock(map_name="3")
     extractor._map_cache.map_data_raw = b"raw map"
     extractor._map_cache.map_image = b"before"
@@ -153,7 +153,7 @@ async def test_connector_redraws_from_the_last_download() -> None:
     with patch("custom_components.robot_vacuum_map.connector.to_image", return_value=b"after"):
         data = await extractor.redraw()
 
-    extractor._vacuum_connector.redraw.assert_awaited_once_with(b"raw map")
+    extractor._vacuum.redraw.assert_awaited_once_with(b"raw map")
     assert data.map_data is redrawn
     assert redrawn.map_name == "3"
     assert data.map_image == b"after"
@@ -175,7 +175,7 @@ async def test_connector_redraws_nothing_while_automatic_updates_are_off() -> No
     extractor.set_auto_updating(False)
 
     assert await extractor.redraw() is None
-    extractor._vacuum_connector.redraw.assert_not_awaited()
+    extractor._vacuum.redraw.assert_not_awaited()
 
 
 async def test_connector_redraws_nothing_the_vacuum_does_not_redraw() -> None:

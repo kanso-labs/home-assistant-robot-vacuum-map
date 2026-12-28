@@ -2,7 +2,7 @@
 
 Robot Vacuum Map's addition to Better's Xiaomi class (`vacuum_xiaomi_extended.py`). Xiaomi Home stands in
 for the vacuum on the LAN, which is asked only for what Xiaomi Home cannot tell. The cloud, the vacuum and
-the map are the synthetic ones of `test_xiaomi_live_data.py`.
+the map are the synthetic ones of `xiaomi_cleaning.py`.
 """
 
 from __future__ import annotations
@@ -15,16 +15,16 @@ from vacuum_map_parser_base.config.image_config import ImageConfig
 from vacuum_map_parser_base.config.size import Sizes
 
 from custom_components.robot_vacuum_map.connector.platforms import AVAILABLE_VACUUM_PLATFORMS
+from custom_components.robot_vacuum_map.connector.vacuums.base.lan import OFF_UPDATES
 from custom_components.robot_vacuum_map.connector.vacuums.base.model import VacuumApi, VacuumConfig
-from custom_components.robot_vacuum_map.connector.vacuums.vacuum_xiaomi import OFF_UPDATES
 from custom_components.robot_vacuum_map.connector.vacuums.vacuum_xiaomi_extended import (
     ExtendedXiaomiCloudVacuum,
 )
 
-from .conftest import make_device
+from .entries import make_device
 from .fake_miio import FakeLanVacuum, lan_vacuum
-from .test_vacuum_xiaomi import DEVICE_ID, USER_ID
-from .test_xiaomi_live_data import CLEANING, PATH, TOKEN, cleaning_cloud
+from .xiaomi_cleaning import CLEANING, PATH, TOKEN, cleaning_cloud
+from .xiaomi_map import DEVICE_ID, USER_ID
 
 B108GL = "xiaomi.vacuum.b108gl"
 STATUS, POSITION = (2, 1), (7, 4)
@@ -57,7 +57,7 @@ class FakeXiaomiHome:
 
 def make_vacuum(cloud, xiaomi_home: FakeXiaomiHome | None, model: str = B108GL) -> ExtendedXiaomiCloudVacuum:
     return ExtendedXiaomiCloudVacuum(VacuumConfig(
-        connector=cloud.connector,
+        client=cloud.connector,
         device_info=make_device(model=model, device_id=DEVICE_ID, user_id=USER_ID),
         server="de",
         device_id=DEVICE_ID,
@@ -136,7 +136,7 @@ async def test_draws_the_robot_where_xiaomi_home_reports_it() -> None:
     lan = FakeLanVacuum(B108GL, properties=dict(CLEANING[B108GL]))
     with lan_vacuum(lan):
         vacuum = make_vacuum(cleaning_cloud(B108GL), FakeXiaomiHome(activity=None))
-        map_data, _ = await vacuum.get_map()
+        map_data = (await vacuum.get_map()).map_data
 
     assert robot(map_data) == (300, 200)
     assert path(map_data) == PATH
@@ -148,7 +148,7 @@ async def test_other_models_ask_the_vacuum_as_better_does() -> None:
     lan = FakeLanVacuum(model, properties=dict(CLEANING[model]))
     with lan_vacuum(lan):
         vacuum = make_vacuum(cleaning_cloud(model), FakeXiaomiHome(), model=model)
-        map_data, _ = await vacuum.get_map()
+        map_data = (await vacuum.get_map()).map_data
 
     assert robot(map_data) == (120, -80)
     assert (2, 2) in asked(lan)
@@ -161,7 +161,7 @@ async def test_moves_the_robot_between_downloads() -> None:
     lan = FakeLanVacuum(B108GL, properties=dict(CLEANING[B108GL]))
     with lan_vacuum(lan):
         vacuum = make_vacuum(cloud, xiaomi_home)
-        _, raw = await vacuum.get_map()
+        raw = (await vacuum.get_map()).raw_map_data
         downloads, lan_calls = len(cloud.requested()), len(lan.calls)
 
         xiaomi_home.values[POSITION] = position(310, 210)
@@ -181,10 +181,10 @@ async def test_hands_the_path_back_to_the_next_download() -> None:
     xiaomi_home = FakeXiaomiHome()
     with lan_vacuum(FakeLanVacuum(B108GL, properties=dict(CLEANING[B108GL]))):
         vacuum = make_vacuum(cloud, xiaomi_home)
-        _, raw = await vacuum.get_map()
+        raw = (await vacuum.get_map()).raw_map_data
         xiaomi_home.values[POSITION] = position(310, 210)
         await vacuum.redraw(raw)
-        map_data, _ = await vacuum.get_map()
+        map_data = (await vacuum.get_map()).map_data
 
     assert path(map_data) == PATH
     assert robot(map_data) == (310, 210)
@@ -194,7 +194,7 @@ async def test_redraws_only_a_robot_that_moved() -> None:
     xiaomi_home = FakeXiaomiHome()
     with lan_vacuum(FakeLanVacuum(B108GL, properties=dict(CLEANING[B108GL]))):
         vacuum = make_vacuum(cleaning_cloud(B108GL), xiaomi_home)
-        _, raw = await vacuum.get_map()
+        raw = (await vacuum.get_map()).raw_map_data
         unmoved = await vacuum.redraw(raw)
         xiaomi_home.values[POSITION] = None
         unknown = await vacuum.redraw(raw)
@@ -208,7 +208,7 @@ async def test_redraws_nothing_on_the_dock() -> None:
     with lan_vacuum(FakeLanVacuum(B108GL, properties=dict(CLEANING[B108GL]))):
         vacuum = make_vacuum(cleaning_cloud(B108GL), xiaomi_home)
         await vacuum.should_update_map()
-        _, raw = await vacuum.get_map()
+        raw = (await vacuum.get_map()).raw_map_data
         xiaomi_home.values[POSITION] = position(310, 210)
 
         assert await vacuum.redraw(raw) is None
@@ -217,6 +217,6 @@ async def test_redraws_nothing_on_the_dock() -> None:
 async def test_redraws_nothing_without_xiaomi_home() -> None:
     with lan_vacuum(FakeLanVacuum(B108GL, properties=dict(CLEANING[B108GL]))):
         vacuum = make_vacuum(cleaning_cloud(B108GL), None)
-        _, raw = await vacuum.get_map()
+        raw = (await vacuum.get_map()).raw_map_data
 
         assert await vacuum.redraw(raw) is None

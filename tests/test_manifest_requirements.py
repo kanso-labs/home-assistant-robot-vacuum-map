@@ -10,6 +10,7 @@ from __future__ import annotations
 import ast
 import json
 import sys
+import tomllib
 from importlib import metadata
 from pathlib import Path
 
@@ -113,19 +114,20 @@ def test_manifest_allows_no_release_with_a_known_advisory() -> None:
     allowed = {
         advisory: versions
         for advisory, (name, affected) in AFFECTED.items()
-        if (versions := [version for version in affected if version in specifiers[name]])
+        if name in specifiers  # protobuf is left to Home Assistant (AGENTS.md)
+        and (versions := [version for version in affected if version in specifiers[name]])
     }
-    assert allowed == {}, "raise the minimum in manifest.json and requirements_test.txt"
+    assert allowed == {}, "raise the version in manifest.json and pyproject.toml"
 
 
 def test_the_tests_run_with_the_manifests_minimums() -> None:
-    """requirements_test.txt repeats the manifest's ranges; only the Roborock parser is pinned there."""
-    lines = (INTEGRATION.parents[1] / "requirements_test.txt").read_text().splitlines()
-    tested = {r.name: r for r in map(Requirement, filter(None, (line.split("#")[0].strip() for line in lines)))}
+    """pyproject.toml's test group pins exactly the version the manifest pins, or names as its minimum."""
+    project = tomllib.loads((INTEGRATION.parents[1] / "pyproject.toml").read_text())
+    tested = {r.name: str(r.specifier) for r in map(Requirement, project["dependency-groups"]["test"])}
     different = {
-        requirement: str(tested.get(requirement.name))
+        str(requirement): tested.get(requirement.name)
         for requirement in map(Requirement, MANIFEST["requirements"])
-        if requirement.name != "vacuum-map-parser-roborock" and tested.get(requirement.name) != requirement
+        if tested.get(requirement.name) != str(requirement.specifier).replace(">=", "==")
     }
     assert different == {}
 
@@ -166,10 +168,12 @@ def test_shared_requirements_are_bounded_and_fit_home_assistant() -> None:
         if exact and not requirement.specifier.contains(exact[0], prereleases=True):
             conflicts[name] = (str(requirement.specifier), str(pin.specifier))
     assert conflicts == {}, "manifest excludes the version Home Assistant pins"
-    # hassfest refuses an exact pin on a package Home Assistant itself depends on.
+    # hassfest refuses an exact pin on a package Home Assistant itself depends on. pycryptodome is not one:
+    # Home Assistant only constrains it to a minimum, so the manifest pins it as it does the parsers.
     exact_shared = sorted(
         name for name, requirement in requirements.items()
         if name in pins and any(s.operator == "==" for s in requirement.specifier)
+        and any(s.operator == "==" for s in pins[name].specifier)
     )
     assert exact_shared == [], "use a minimum version (>=) for packages Home Assistant pins"
     for name in ("python-miio", "pycryptodome", "protobuf"):

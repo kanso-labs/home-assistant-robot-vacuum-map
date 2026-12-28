@@ -34,7 +34,7 @@ from .fake_xiaomi import FakeResponse
 from .translations import TRANSLATIONS
 from .vacuum_home import IMAGE, MAP_URL, opaque_map, UNSUPPORTED, Vendor
 
-ISSUES_URL = "https://github.com/Igloczek/better-xiaomi-cloud-map-extractor/issues"
+ISSUES_URL = "https://github.com/kanso-labs/home-assistant-robot-vacuum-map/issues"
 # What Xiaomi Cloud does with a map object the vacuum never uploads: no URL, or a URL that 404s.
 CLOUD_ANSWERS = {
     "the cloud serves an object": None,
@@ -90,7 +90,7 @@ async def test_unsupported_model_shows_the_placeholder_and_its_own_repair_withou
         "name": "Living room vacuum",
         "model": UNSUPPORTED.model,
         "issues_url": ISSUES_URL,
-        "request_url": f"{ISSUES_URL}/new?template=new_platform_request.yml",
+        "request_url": f"{ISSUES_URL}/new",
     }
     text = TRANSLATIONS["issues"]["unsupported_model"]
     for placeholder in ("{name}", "{model}"):

@@ -61,7 +61,6 @@ ALLOWED: dict[str, tuple[str, str | None]] = {
     # ConfigFlow helpers Home Assistant documents for integrations' config flows
     # (developers.home-assistant.io, "Config flow").
     "_abort_if_unique_id_configured": ("documented ConfigFlow helper (unique ids)", None),
-    "_async_abort_entries_match": ("documented ConfigFlow helper (duplicate entries)", None),
     "_async_current_entries": ("documented ConfigFlow helper (existing entries)", None),
     "_get_reauth_entry": ("documented ConfigFlow helper (reauthentication)", None),
     "_get_reconfigure_entry": ("documented ConfigFlow helper (reconfiguration)", None),
@@ -76,6 +75,16 @@ ALLOWED: dict[str, tuple[str, str | None]] = {
     "_iv": ("vacuum-map-parser-dreame DreameMapDataParser", "connector/vacuums/vacuum_dreame.py"),
     # The integration's own XiaomiCloudClient, read in its own from_config.
     "_session": ("XiaomiCloudClient's own session", "connector/xiaomi_cloud/client.py"),
+}
+# The same for Robot Vacuum Map's own modules, apart so that Better's list stays as Better has it: the file ->
+# its names, each not Home Assistant's.
+ALLOWED_IN_OURS: dict[str, set[str]] = {
+    # What the class overrides of Better's, called through super().
+    "connector/vacuums/vacuum_xiaomi_extended.py": {
+        "_download_object", "_parse_cache_extra", "_prepare_get_map", "_read_lan", "_read_state",
+    },
+    # vacuum-map-parser-base's ImageGenerator, as for ijai_render.py above.
+    "connector/vacuums/xiaomi_miot_extended.py": {"_draw_on_new_layer", "_use_transparency"},
 }
 HOW_TO_FIX = (
     "Home Assistant can change or remove internals in any release without notice (2026.11 removed "
@@ -524,7 +533,7 @@ def internal_uses(path: str, tree: ast.Module, members: dict[Ref, set[str]], key
 
     for receiver, name, line, owner in attribute_uses(tree):
         on_self = isinstance(receiver, ast.Name) and receiver.id in ("self", "cls")
-        allowed = name in ALLOWED and ALLOWED[name][1] in (None, file)
+        allowed = (name in ALLOWED and ALLOWED[name][1] in (None, file)) or name in ALLOWED_IN_OURS.get(file, ())
         own = on_self and owner is not None and name in members.get((path, owner), set())
         if private(name) and not name.startswith("_attr_") and not allowed and not own:
             where = "on self" if on_self else f"on {ast.unparse(receiver)}"
@@ -567,7 +576,7 @@ def unused_allowances(sources: dict[str, str]) -> list[str]:
     return sorted(
         name for name, (_reason, file) in ALLOWED.items()
         if not any(used_name == name and file in (None, used_file) for used_name, used_file in used)
-    )
+    ) + sorted(name for file, names in ALLOWED_IN_OURS.items() for name in names if (name, file) not in used)
 
 
 def test_allowed_names_are_used() -> None:

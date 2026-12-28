@@ -111,7 +111,7 @@ UNFIXABLE_FAILURES = (MAP_SAVING_DISABLED, MAP_ENCRYPTED, MAP_NOT_UPLOADED, MAP_
 # Where support for a model is tracked, for the failures only a new release can fix.
 ISSUES_URL = "https://github.com/kanso-labs/home-assistant-robot-vacuum-map/issues"
 REPORT_URL = f"{ISSUES_URL}/new"
-REQUEST_SUPPORT_URL = f"{ISSUES_URL}/new?template=new_platform_request.yml"
+REQUEST_SUPPORT_URL = REPORT_URL
 # Fixed with the vacuum's own IP address and token, which can be typed in without the cloud.
 LAN_FAILURES = (VACUUM_TOKEN, VACUUM_UNREACHABLE)
 # Map updates in a row that fail the same way before it is worth asking the user.

@@ -2,7 +2,7 @@
 
 import datetime
 
-from custom_components.robot_vacuum_map.connector.xiaomi_cloud.session import XiaomiCloudConnectorConfig
+from custom_components.robot_vacuum_map.connector.xiaomi_cloud.client import XiaomiCloudClientConfig
 
 PASSWORD = "hunter2-password"
 SERVICE_TOKEN = "t0k3n-service"
@@ -12,7 +12,7 @@ USERNAME = "user@example.com"
 
 
 def test_keeps_the_secrets_out_of_the_connector_config_repr() -> None:
-    config = XiaomiCloudConnectorConfig(
+    config = XiaomiCloudClientConfig(
         username=USERNAME,
         password=PASSWORD,
         server="de",

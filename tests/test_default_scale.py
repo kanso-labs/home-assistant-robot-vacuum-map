@@ -6,19 +6,31 @@ from __future__ import annotations
 
 from unittest.mock import MagicMock
 
+from homeassistant.config_entries import SOURCE_USER
 from homeassistant.core import HomeAssistant
 from vacuum_map_parser_base.config.size import Size, Sizes
 
-from custom_components.robot_vacuum_map.const import CONF_IMAGE_CONFIG, CONF_IMAGE_CONFIG_SCALE, CONF_SIZES
+from custom_components.robot_vacuum_map.const import (
+    CONF_IMAGE_CONFIG,
+    CONF_IMAGE_CONFIG_SCALE,
+    CONF_SIZES,
+    CONF_USED_MAP_API,
+    DOMAIN,
+)
 from custom_components.robot_vacuum_map.types import XiaomiCloudMapExtractorConfigEntry
 
-from .test_config_flow import _confirm, _start_credentials_login, _submit_credentials
+from .const import HOST, PASSWORD, TOKEN, USERNAME
+from .former_releases import DATA_0_13, OPTIONS_0_13
 
 
 async def test_a_new_entry_draws_at_four_times_the_grid(
         hass: HomeAssistant, cloud_connector: MagicMock, no_store: MagicMock
 ) -> None:
-    result = await _confirm(hass, await _submit_credentials(hass, await _start_credentials_login(hass)))
+    configure = hass.config_entries.flow.async_configure
+    flow = await hass.config_entries.flow.async_init(DOMAIN, context={"source": SOURCE_USER})
+    await configure(flow["flow_id"], {"next_step_id": "auth_credentials"})
+    await configure(flow["flow_id"], {"username": USERNAME, "password": PASSWORD})
+    result = await configure(flow["flow_id"], {"host": HOST, "token": TOKEN, CONF_USED_MAP_API: "VIOMI"})
 
     options = result["options"]
     assert options[CONF_IMAGE_CONFIG][CONF_IMAGE_CONFIG_SCALE] == 4
@@ -31,8 +43,6 @@ def test_an_entry_keeps_the_scale_its_options_hold() -> None:
     """The default changes nothing for an entry that has options: they are read as stored."""
     from custom_components.robot_vacuum_map.connector.model import XiaomiCloudMapExtractorConnectorConfiguration
     from custom_components.robot_vacuum_map import to_configuration
-
-    from .test_upgrade_from_0_13 import DATA_0_13, OPTIONS_0_13
 
     options = {**OPTIONS_0_13, CONF_IMAGE_CONFIG: {**OPTIONS_0_13[CONF_IMAGE_CONFIG], CONF_IMAGE_CONFIG_SCALE: 1}}
     entry = MagicMock(spec=XiaomiCloudMapExtractorConfigEntry, data=DATA_0_13, options=options)
