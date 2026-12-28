@@ -5,7 +5,7 @@ as a line of its own, the map and trajectory downloaded only when their index mo
 in diagnostics. Most cases run on what a real S20+ gave: `tests/fixtures/b108gl` holds its map, decrypted,
 and the properties of two diagnostics downloads taken during one clean, with the room names replaced and
 the object names redacted as diagnostics gave them. The cloud and the vacuum are the fakes of
-`test_xiaomi_live_data.py`.
+`xiaomi_cleaning.py`.
 """
 
 from __future__ import annotations
@@ -38,10 +38,10 @@ from custom_components.robot_vacuum_map.connector.vacuums.xiaomi_miot_extended i
     with_restricted_regions,
 )
 
-from .conftest import make_device
+from .entries import make_device
 from .fake_miio import FakeLanVacuum, lan_vacuum
-from .test_vacuum_xiaomi import DEVICE_ID, USER_ID, encrypt_xiaomi_map
-from .test_xiaomi_live_data import TOKEN, Cloud
+from .xiaomi_cleaning import TOKEN, Cloud
+from .xiaomi_map import DEVICE_ID, USER_ID, encrypt_xiaomi_map
 
 B108GL = "xiaomi.vacuum.b108gl"
 SWEEPING, CHARGED = 4, 8
@@ -64,7 +64,7 @@ RESTRICTED_WALLS = [[-1960, -9090, -1935, -7635], [480, -7705, 2880, -7705]]
 
 def make_vacuum(cloud: Cloud, model: str = B108GL, **config: Any) -> ExtendedXiaomiCloudVacuum:
     return ExtendedXiaomiCloudVacuum(VacuumConfig(**{
-        "connector": cloud.connector,
+        "client": cloud.connector,
         "device_info": make_device(model=model, device_id=DEVICE_ID, user_id=USER_ID),
         "server": "de",
         "device_id": DEVICE_ID,
@@ -93,7 +93,7 @@ def captured(properties: dict[str, Any]) -> dict[tuple[int, int], Any]:
 async def updated(vacuum: ExtendedXiaomiCloudVacuum, lan: FakeLanVacuum):
     with lan_vacuum(lan):
         assert await vacuum.should_update_map()
-        map_data, _ = await vacuum.get_map()
+        map_data = (await vacuum.get_map()).map_data
     return map_data
 
 
@@ -218,7 +218,7 @@ async def test_asks_the_lan_once_per_update_while_the_vacuum_is_off_it() -> None
     vacuum = make_vacuum(cloud)
 
     with lan_vacuum(lan):
-        map_data, _ = await vacuum.get_map()
+        map_data = (await vacuum.get_map()).map_data
 
     assert [call.command for call in lan.calls].count("get_properties") == 1
     assert [call["method"] for call in lan.cloud_calls] == ["get_properties"]

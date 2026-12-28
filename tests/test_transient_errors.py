@@ -17,7 +17,7 @@ from custom_components.robot_vacuum_map.connector.utils.exceptions import (
     InvalidCredentialsException,
     RetryLaterException,
 )
-from custom_components.robot_vacuum_map.connector.xiaomi_cloud.connector import XiaomiCloudConnector
+from custom_components.robot_vacuum_map.connector.xiaomi_cloud.client import XiaomiCloudClient
 
 from .fake_xiaomi import (
     API,
@@ -30,8 +30,10 @@ from .fake_xiaomi import (
     bad_gateway,
     html_page,
 )
-from .test_cloud_session import stored_config
-from .test_session_lifecycle import SessionSaver, make_connector, no_map_parsing, stored_session, vacuum_cloud  # noqa: F401
+from .cloud import make_connector, SessionSaver, stored_config, stored_session, vacuum_cloud
+
+# Map parsing is not under test; the session handling around the download is.
+pytestmark = pytest.mark.usefixtures("no_map_parsing")
 
 TRANSIENT = [bad_gateway, html_page]
 TRANSIENT_IDS = ["502-html", "200-html"]
@@ -44,7 +46,7 @@ TRANSIENT_IDS = ["502-html", "200-html"]
 async def test_renewal_outage_at_service_login_is_retryable(answer) -> None:
     cloud = FakeXiaomiCloud()
     cloud.on("GET", SERVICE_LOGIN, answer)
-    connector = await XiaomiCloudConnector.from_config(stored_config(), cloud.session_creator)
+    connector = await XiaomiCloudClient.from_config(stored_config(), cloud.session_creator)
 
     with pytest.raises(FailedConnectionException):
         await connector.renew_session()
@@ -56,7 +58,7 @@ async def test_renewal_outage_at_sts_is_retryable() -> None:
     cloud = FakeXiaomiCloud()
     cloud.pass_token_login()
     cloud.on("GET", STS, lambda r: FakeResponse(status=503, body="<html>Service Unavailable</html>"))
-    connector = await XiaomiCloudConnector.from_config(stored_config(), cloud.session_creator)
+    connector = await XiaomiCloudClient.from_config(stored_config(), cloud.session_creator)
 
     with pytest.raises(FailedConnectionException):
         await connector.renew_session()
@@ -107,7 +109,7 @@ async def test_password_login_outage_is_retryable_not_invalid_credentials(step, 
     cloud.sts_issuing("token-from-password")
     cloud.on(*{"serviceLogin": ("GET", SERVICE_LOGIN), "serviceLoginAuth2": ("POST", SERVICE_LOGIN_AUTH2),
                "sts": ("GET", STS)}[step], answer)
-    connector = XiaomiCloudConnector(cloud.session_creator, server="de")
+    connector = XiaomiCloudClient(cloud.session_creator, server="de")
 
     with pytest.raises(FailedConnectionException):
         await connector.login_with_credentials("user@example.com", "made-up-password")
@@ -118,7 +120,7 @@ async def test_password_refused_by_xiaomi_is_still_invalid_credentials() -> None
     cloud = FakeXiaomiCloud()
     cloud.pass_token_login(accepted=False)
     cloud.password_login("invalid")
-    connector = XiaomiCloudConnector(cloud.session_creator, server="de")
+    connector = XiaomiCloudClient(cloud.session_creator, server="de")
 
     with pytest.raises(InvalidCredentialsException):
         await connector.login_with_credentials("user@example.com", "made-up-password")
@@ -131,7 +133,7 @@ async def test_failed_password_login_keeps_the_stored_session_and_pass_token() -
     cloud = FakeXiaomiCloud()
     cloud.pass_token_login(accepted=False)
     cloud.on("POST", SERVICE_LOGIN_AUTH2, bad_gateway)
-    connector = await XiaomiCloudConnector.from_config(stored_config(), cloud.session_creator)
+    connector = await XiaomiCloudClient.from_config(stored_config(), cloud.session_creator)
 
     with pytest.raises(FailedConnectionException):
         await connector.login_with_credentials("user@example.com", "made-up-password")

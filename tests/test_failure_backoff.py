@@ -35,30 +35,23 @@ from custom_components.robot_vacuum_map.connector.utils.exceptions import (
     FailedConnectionException,
     FailedMapDownloadException,
     FailedLoginException,
+    MapNotUploadedException,
     RetryLaterException,
 )
-from custom_components.robot_vacuum_map.connector.xiaomi_cloud.connector import XiaomiCloudConnector
+from custom_components.robot_vacuum_map.connector.vacuums.base.vacuum_base import (
+    MapDownload,
+    MapUpdateTimings,
+)
 from custom_components.robot_vacuum_map.const import DEFAULT_UPDATE_INTERVAL
 from custom_components.robot_vacuum_map.coordinator import (
     XiaomiCloudMapExtractorDataUpdateCoordinator,
 )
+from .entries import failing_extractor
 
 LOGGER = "custom_components.robot_vacuum_map"
-MAP = (MagicMock(name="map_data"), b"raw map")
+MAP = MapDownload(MagicMock(name="map_data"), b"raw map", MapUpdateTimings())
 
 
-def _extractor(*, moving: bool | None = None) -> XiaomiCloudMapExtractorConnector:
-    extractor = XiaomiCloudMapExtractorConnector(MagicMock(), MagicMock(model="viomi.vacuum.x1"), None)
-    extractor._cloud.cloud_connector = MagicMock(spec=XiaomiCloudConnector)
-    extractor._cloud.cloud_connector.has_service_token.return_value = True
-    extractor._cloud.cloud_connector.is_session_expiring.return_value = False
-    vacuum = MagicMock()
-    vacuum.get_map = AsyncMock(side_effect=FailedMapDownloadException())
-    vacuum.should_update_map = AsyncMock(return_value=moving)
-    vacuum.lan_reachable = None
-    extractor._vacuum_connector = vacuum
-    extractor._status = Status.OK
-    return extractor
 
 
 async def _attempts_over(
@@ -67,10 +60,10 @@ async def _attempts_over(
     """The update numbers (one every DEFAULT_UPDATE_INTERVAL, the first at 0) that tried a download."""
     attempts = []
     for update in range(int(span / DEFAULT_UPDATE_INTERVAL)):
-        before = extractor._vacuum_connector.get_map.await_count
+        before = extractor._vacuum.get_map.await_count
         with contextlib.suppress(Exception):  # raised failures are what some tests drive
             await extractor.get_data()
-        if extractor._vacuum_connector.get_map.await_count > before:
+        if extractor._vacuum.get_map.await_count > before:
             attempts.append(update)
         freezer.tick(DEFAULT_UPDATE_INTERVAL)
     return attempts
@@ -96,9 +89,9 @@ def test_backoff_is_one_then_five_minutes_after_three_failures() -> None:
 )
 @pytest.mark.parametrize("has_map", [False, True], ids=["no map yet", "map shown"])
 async def test_failing_download_backs_off(freezer: FrozenDateTimeFactory, moving: bool | None, has_map: bool) -> None:
-    extractor = _extractor(moving=moving)
+    extractor = failing_extractor(moving=moving)
     if has_map:
-        extractor._map_cache.map_data = MAP[0]
+        extractor._map_cache.map_data = MAP.map_data
     span = timedelta(minutes=20)
 
     attempts = await _attempts_over(extractor, freezer, span)
@@ -111,29 +104,29 @@ async def test_failing_download_backs_off(freezer: FrozenDateTimeFactory, moving
 
 
 async def test_working_download_ends_the_backoff(freezer: FrozenDateTimeFactory) -> None:
-    extractor = _extractor(moving=True)
+    extractor = failing_extractor(moving=True)
     await _attempts_over(extractor, freezer, timedelta(minutes=2))  # backing off: 3 fast failures, one at 1 min
 
-    extractor._vacuum_connector.get_map = AsyncMock(return_value=MAP)
+    extractor._vacuum.get_map = AsyncMock(return_value=MAP)
     extractor._map_cache.map_image = b"image"  # skip drawing the mock map
     freezer.tick(timedelta(minutes=5))
     await extractor.get_data()
     assert extractor._map_cache.status is Status.OK
 
-    extractor._vacuum_connector.get_map = AsyncMock(side_effect=FailedMapDownloadException())
+    extractor._vacuum.get_map = AsyncMock(side_effect=FailedMapDownloadException())
     assert await _attempts_over(extractor, freezer, timedelta(minutes=2)) == [0, 1, 2, 8]  # from the start again
 
 
 async def test_force_map_update_downloads_at_once_while_backing_off(freezer: FrozenDateTimeFactory) -> None:
-    extractor = _extractor(moving=True)
+    extractor = failing_extractor(moving=True)
     await _attempts_over(extractor, freezer, timedelta(minutes=2))
-    calls = extractor._vacuum_connector.get_map.await_count
+    calls = extractor._vacuum.get_map.await_count
     assert extractor.retry_after() is not None
 
     extractor.force_refresh()
     await extractor.get_data()
 
-    assert extractor._vacuum_connector.get_map.await_count == calls + 1
+    assert extractor._vacuum.get_map.await_count == calls + 1
     # The forced attempt starts a new count: the next updates try again before backing off.
     assert extractor.retry_after() is None
     assert await _attempts_over(extractor, freezer, timedelta(seconds=30)) == [0, 1]
@@ -142,9 +135,9 @@ async def test_force_map_update_downloads_at_once_while_backing_off(freezer: Fro
 async def test_raised_failure_is_raised_again_while_backing_off(freezer: FrozenDateTimeFactory) -> None:
     """A failure without a map to show (a cloud outage) keeps failing the update during the wait,
     without asking the cloud; Home Assistant is told when to try again."""
-    extractor = _extractor(moving=True)
+    extractor = failing_extractor(moving=True)
     outage = FailedConnectionException(TimeoutError())
-    extractor._vacuum_connector.get_map = AsyncMock(side_effect=outage)
+    extractor._vacuum.get_map = AsyncMock(side_effect=outage)
 
     attempts = await _attempts_over(extractor, freezer, timedelta(minutes=2))
 
@@ -154,12 +147,65 @@ async def test_raised_failure_is_raised_again_while_backing_off(freezer: FrozenD
     )
     with pytest.raises(FailedConnectionException):
         await extractor.get_data()
-    assert extractor._vacuum_connector.get_map.await_count == 4
+    assert extractor._vacuum.get_map.await_count == 4
+
+
+@pytest.mark.parametrize(
+    ("moving", "has_map", "lan_reachable", "kept"),
+    [
+        (False, True, True, True),
+        (False, True, None, True),  # a vendor whose status comes from the cloud
+        (True, True, True, False),
+        (None, True, None, False),  # cannot tell whether it moves
+        (False, False, True, False),  # no map to keep: a vacuum that never uploads gets the repair
+        (False, True, False, False),  # the map name went unanswered on the LAN: the LAN repair counts it
+    ],
+    ids=["idle", "idle, cloud status", "moving", "cannot tell", "no map yet", "off the LAN"],
+)
+async def test_idle_vacuum_without_a_new_upload_keeps_its_map(
+    moving: bool | None, has_map: bool, lan_reachable: bool | None, kept: bool
+) -> None:
+    """#135: a docked Roborock answering "retry" (a Dreame with an empty map key raises the same) has
+    uploaded nothing since the map shown. That counted as a failed download towards the repair and the
+    backoff. Only while the vacuum says it is idle and a map is shown is it no failure."""
+    extractor = failing_extractor(moving=moving)
+    vacuum = extractor._vacuum
+    vacuum.lan_reachable = None if lan_reachable is None else True  # the status read answered
+
+    async def no_map_name(**_kwargs: object) -> None:
+        vacuum.lan_reachable = lan_reachable  # a Roborock asks the map name on the LAN too
+        raise MapNotUploadedException()
+
+    vacuum.get_map = AsyncMock(side_effect=no_map_name)
+    extractor._vacuum.map_signal = AsyncMock(return_value=None)
+    extractor._map_cache.status = Status.OK
+    if has_map:
+        extractor._map_cache.map_data = MAP.map_data  # not downloaded since setup: the idle check is due
+
+    data = await extractor.get_data()
+
+    assert extractor._vacuum.get_map.await_count == 1
+    health = extractor.health.as_dict()
+    if kept:
+        assert data.status is Status.OK
+        assert not data.map_requested, "nothing new for Repairs to count"
+        assert not data.map_not_uploaded
+        assert extractor._policy.failed_downloads == 0
+        assert health["stages"]["map_name"] == health["stages"]["map_name"] | {
+            "status": "degraded", "reason": "idle_map_not_uploaded"
+        }
+        assert health["updates"]["skipped_idle"] == 1 and health["updates"]["failed"] == 0
+    else:
+        assert data.status is Status.FAILED_MAP_DOWNLOAD
+        assert data.map_requested
+        # Off the LAN the LAN repair counts updates, not the backoff (as before).
+        assert extractor._policy.failed_downloads == (0 if lan_reachable is False else 1)
+        assert health["updates"]["failed"] == 1
 
 
 async def test_password_login_throttle_says_when_to_retry(freezer: FrozenDateTimeFactory) -> None:
-    extractor = _extractor(moving=True)
-    connector = extractor._cloud.cloud_connector
+    extractor = failing_extractor(moving=True)
+    connector = extractor._cloud.client
     connector.has_service_token.return_value = False
     connector.has_pass_token.return_value = False
     connector.login_with_credentials = AsyncMock(side_effect=FailedLoginException())
@@ -178,7 +224,7 @@ async def test_first_failure_and_recovery_are_logged_once(
     freezer: FrozenDateTimeFactory, caplog: pytest.LogCaptureFixture
 ) -> None:
     caplog.set_level(logging.DEBUG)
-    extractor = _extractor(moving=True)
+    extractor = failing_extractor(moving=True)
 
     await _attempts_over(extractor, freezer, timedelta(minutes=20))
     extractor.force_refresh()
@@ -189,7 +235,7 @@ async def test_first_failure_and_recovery_are_logged_once(
     assert "viomi.vacuum.x1" in loud[0].getMessage()
 
     caplog.clear()
-    extractor._vacuum_connector.get_map = AsyncMock(return_value=MAP)
+    extractor._vacuum.get_map = AsyncMock(return_value=MAP)
     extractor._map_cache.map_image = b"image"
     extractor.force_refresh()
     await extractor.get_data()
@@ -232,10 +278,10 @@ async def test_vacuum_off_the_lan_is_asked_at_every_update(
     """A Roborock names its map only on the LAN: without an answer the cloud is not asked, and the LAN
     repair counts updates, so these failures do not back off. They are still logged once."""
     caplog.set_level(logging.DEBUG)
-    extractor = _extractor(moving=True)
-    vacuum = extractor._vacuum_connector
+    extractor = failing_extractor(moving=True)
+    vacuum = extractor._vacuum
 
-    async def off_the_lan():
+    async def off_the_lan(**_kwargs: object) -> None:
         vacuum.lan_reachable = False
         raise FailedMapDownloadException()
 

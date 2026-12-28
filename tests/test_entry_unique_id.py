@@ -11,7 +11,7 @@ from unittest.mock import MagicMock
 
 from homeassistant import config_entries
 from homeassistant.core import HomeAssistant
-from pytest_homeassistant.common import MockConfigEntry
+from .harness import MockConfigEntry
 
 from custom_components.robot_vacuum_map.const import DOMAIN
 

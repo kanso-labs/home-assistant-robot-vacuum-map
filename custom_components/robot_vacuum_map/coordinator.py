@@ -1,13 +1,13 @@
 import logging
+from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Self
-
-from miio import DeviceException
+from typing import Any, Self
 
 from aiohttp import ClientError
-from homeassistant.config_entries import ConfigEntry
+from homeassistant.config_entries import ConfigEntry, ConfigEntryState
 from homeassistant.core import Event, EventStateChangedData, HomeAssistant, callback
 from homeassistant.exceptions import ConfigEntryAuthFailed, HomeAssistantError
+from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from .connector import XiaomiCloudMapExtractorConnector
@@ -22,6 +22,7 @@ from .connector.utils.exceptions import (
     InvalidDeviceTokenException,
     InvalidCredentialsException,
     CaptchaRequiredException,
+    CloudRefusedException,
     DeviceNotFoundException,
     FailedConnectionException,
     FailedMapDownloadException,
@@ -30,11 +31,12 @@ from .connector.utils.exceptions import (
     MapSavingDisabledException,
     EncryptedMapUnsupportedException,
     RetryLaterException,
+    SessionRefusedException,
     UserActionRequiredException,
     VacuumUnreachableException,
 )
 from .const import DOMAIN, DEFAULT_UPDATE_INTERVAL
-from .issues import async_check_map_format, async_report_update
+from .issues import MAP_NOT_UPLOADED, async_check_map_format, async_report_update, entry_issue_id
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -57,17 +59,22 @@ def auth_issue_for(err: XiaomiCloudMapExtractorException) -> AuthIssue:
         return AuthIssue("invalid_credentials")
     if isinstance(err, (DeviceNotFoundException, InvalidDeviceTokenException)):
         return AuthIssue("device_not_found")
+    if isinstance(err, SessionRefusedException):
+        return AuthIssue("session_refused")
     return AuthIssue("session_expired")
 
 
 def update_failure_key(err: Exception) -> str:
     """Why a map update failed, as a translated message (`exceptions` in translations/en.json)."""
+    if isinstance(err, CloudRefusedException) or (
+        isinstance(err, RetryLaterException) and err.cause == "cloud_refused"
+    ):
+        return "cloud_refused"
     if isinstance(err, RetryLaterException):
         return "login_retry_later"
     if isinstance(err, DeviceNotFoundException):
         return "vacuum_not_in_region"
-    if isinstance(err, InvalidDeviceTokenException) or (
-            isinstance(err, FailedConnectionException) and isinstance(err.base_exception, DeviceException)):
+    if isinstance(err, InvalidDeviceTokenException):
         return "vacuum_token_refused"
     if isinstance(err, (FailedConnectionException, ClientError, TimeoutError)):
         return "cloud_unavailable"
@@ -81,7 +88,7 @@ def update_failure_key(err: Exception) -> str:
         return "map_encrypted"
     if isinstance(err, FailedMapParseException):
         return "map_parse_failed"
-    if isinstance(err, (VacuumUnreachableException, DeviceException)):
+    if isinstance(err, VacuumUnreachableException):
         return "vacuum_unreachable"
     _LOGGER.error("Unexpected error while updating the map", exc_info=err)
     return "unexpected_error"
@@ -92,6 +99,9 @@ _STATUS_FAILURE_KEYS: dict[XiaomiCloudMapExtractorConnectorStatus, str] = {
     XiaomiCloudMapExtractorConnectorStatus.FAILED_MAP_PARSING: "map_parse_failed",
     XiaomiCloudMapExtractorConnectorStatus.MAP_SAVING_DISABLED: "map_saving_disabled",
     XiaomiCloudMapExtractorConnectorStatus.MAP_ENCRYPTED: "map_encrypted",
+    XiaomiCloudMapExtractorConnectorStatus.CLOUD_UNAVAILABLE: "cloud_unavailable",
+    XiaomiCloudMapExtractorConnectorStatus.INVALID_TOKEN: "vacuum_token_refused",
+    XiaomiCloudMapExtractorConnectorStatus.UNSUPPORTED_MODEL: "unsupported_model",
 }
 
 
@@ -113,9 +123,14 @@ class XiaomiCloudMapExtractorDataUpdateCoordinator(DataUpdateCoordinator[XiaomiC
             hass: HomeAssistant,
             connector: XiaomiCloudMapExtractorConnector,
             config_entry: ConfigEntry | None = None,
+            connector_settings: Mapping[str, Any] | None = None,
     ) -> None:
+        """`connector_settings`: the entry's data the connector was made from; the current data if not given."""
         self.connector = connector
         self.auth_issue: AuthIssue | None = None
+        if connector_settings is None and config_entry is not None:
+            connector_settings = config_entry.data
+        self._connector_settings = connector_settings
         # always_update=False: an update that brings the same map and status writes no state.
         super().__init__(
             hass,
@@ -126,6 +141,22 @@ class XiaomiCloudMapExtractorDataUpdateCoordinator(DataUpdateCoordinator[XiaomiC
             update_method=self.update_data,
             always_update=False,
         )
+
+    def _entry_with_connector_settings(self: Self) -> ConfigEntry | None:
+        """The entry, unless its data changed since the connector was made: what the connector learned is then
+        about the settings before."""
+        entry = self.config_entry
+        return entry if entry is not None and entry.data == self._connector_settings else None
+
+    def _entry_to_report(self: Self) -> ConfigEntry | None:
+        """`_entry_with_connector_settings`, while the entry is set up with this coordinator. A running "Force
+        map update" outlives a reload and the entry's removal: its result is then not the entry's any more."""
+        entry = self._entry_with_connector_settings()
+        if entry is None or entry.state not in (ConfigEntryState.SETUP_IN_PROGRESS, ConfigEntryState.LOADED):
+            return None
+        # Home Assistant drops `runtime_data` when the entry unloads; the next setup stores its own.
+        runtime_data = getattr(entry, "runtime_data", None)
+        return entry if runtime_data is not None and runtime_data.coordinator is self else None
 
     async def update_data(self: Self) -> XiaomiCloudMapExtractorData:
         try:
@@ -138,12 +169,15 @@ class XiaomiCloudMapExtractorDataUpdateCoordinator(DataUpdateCoordinator[XiaomiC
         ) as err:
             self.auth_issue = auth_issue_for(err)
             _LOGGER.debug("Triggering reauth flow (%s)...", self.auth_issue.reason)
+            if self.config_entry is not None and self._entry_to_report() is None:
+                # The settings that could not log in are not the entry's any more: there is no login to ask for.
+                raise UpdateFailed(str(err), translation_domain=DOMAIN, translation_key="map_download_failed") from err
             raise ConfigEntryAuthFailed(
                 str(err), translation_domain=DOMAIN, translation_key=self.auth_issue.reason
             ) from err
         except Exception as err:  # every failure gets a translated message
-            if self.config_entry is not None:
-                async_report_update(self.hass, self.config_entry, err)
+            if (entry := self._entry_to_report()) is not None:
+                async_report_update(self.hass, entry, err)
             key = update_failure_key(err)
             # Only the integration's own messages are known to be redacted: python-miio's name the
             # vacuum's address, and Home Assistant logs this message with every failed update.
@@ -155,6 +189,8 @@ class XiaomiCloudMapExtractorDataUpdateCoordinator(DataUpdateCoordinator[XiaomiC
                 # Home Assistant waits this long before the next update instead of the update interval.
                 retry_after=err.retry_after if isinstance(err, RetryLaterException) else self.connector.retry_after(),
             ) from err
+        if self._entry_to_report() is None:
+            return data
         self.auth_issue = None
         if self.config_entry is not None:
             async_check_map_format(self.hass, self.config_entry, data.status)
@@ -198,6 +234,14 @@ class XiaomiCloudMapExtractorDataUpdateCoordinator(DataUpdateCoordinator[XiaomiC
                 translation_placeholders={"error": detail or "unknown error"},
             ) from err
         if self.data is not None and (status_key := status_failure_key(self.data)):
+            if (
+                status_key == "map_not_uploaded"
+                and self.config_entry is not None
+                and ir.async_get(self.hass).async_get_issue(
+                    DOMAIN, entry_issue_id(MAP_NOT_UPLOADED, self.config_entry.entry_id)
+                )
+            ):
+                status_key = "map_not_uploaded_ongoing"  # the repair says what to check and try
             raise HomeAssistantError(
                 translation_domain=DOMAIN,
                 translation_key=status_key,

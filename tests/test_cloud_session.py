@@ -1,4 +1,4 @@
-"""XiaomiCloudConnector: passToken renewal, error classification and safe exceptions."""
+"""XiaomiCloudClient: passToken renewal, error classification and safe exceptions."""
 
 from __future__ import annotations
 
@@ -14,9 +14,9 @@ from custom_components.robot_vacuum_map.connector.utils.exceptions import (
     SessionExpiredException,
     TwoFactorAuthRequiredException,
 )
-from custom_components.robot_vacuum_map.connector.xiaomi_cloud.connector import (
-    XiaomiCloudConnector,
-    XiaomiCloudConnectorConfig,
+from custom_components.robot_vacuum_map.connector.xiaomi_cloud.client import (
+    XiaomiCloudClient,
+    XiaomiCloudClientConfig,
 )
 
 from .fake_xiaomi import (
@@ -24,28 +24,13 @@ from .fake_xiaomi import (
     NEW_SSECURITY,
     PASS_TOKEN,
     SERVICE_LOGIN,
-    SSECURITY,
     USER_ID,
     FakeResponse,
     FakeXiaomiCloud,
 )
+from .cloud import stored_config
 
 
-def stored_config(**overrides) -> XiaomiCloudConnectorConfig:
-    values = dict(
-        username="user@example.com",
-        password="made-up-password",
-        server="de",
-        user_id=USER_ID,
-        c_user_id="cUser-abc",
-        service_token="old-service-token",
-        expiration=datetime.datetime.now() + datetime.timedelta(hours=6),
-        ssecurity=SSECURITY,
-        device_id="abcdef",
-        pass_token=PASS_TOKEN,
-    )
-    values.update(overrides)
-    return XiaomiCloudConnectorConfig(**values)
 
 
 async def test_password_login_stores_pass_token_in_config() -> None:
@@ -53,7 +38,7 @@ async def test_password_login_stores_pass_token_in_config() -> None:
     cloud.pass_token_login()
     cloud.password_login("ok")
     cloud.sts_issuing("token-from-password")
-    connector = XiaomiCloudConnector(cloud.session_creator, server="de")
+    connector = XiaomiCloudClient(cloud.session_creator, server="de")
 
     await connector.login_with_credentials("user@example.com", "made-up-password")
 
@@ -67,7 +52,7 @@ async def test_config_stored_before_pass_token_existed_still_loads() -> None:
     legacy.pop("pass_token")
     legacy["expiration"] = legacy["expiration"].isoformat()
 
-    config = XiaomiCloudConnectorConfig.from_dict(legacy)
+    config = XiaomiCloudClientConfig.from_dict(legacy)
 
     assert config.pass_token is None
 
@@ -77,7 +62,7 @@ async def test_renew_session_uses_pass_token_without_password() -> None:
     cloud.pass_token_login()
     cloud.password_login("ok")
     cloud.sts_issuing("renewed-service-token")
-    connector = await XiaomiCloudConnector.from_config(stored_config(), cloud.session_creator)
+    connector = await XiaomiCloudClient.from_config(stored_config(), cloud.session_creator)
 
     assert await connector.renew_session() is True
 
@@ -95,7 +80,7 @@ async def test_renew_session_uses_pass_token_without_password() -> None:
 async def test_renew_session_returns_false_when_pass_token_rejected() -> None:
     cloud = FakeXiaomiCloud()
     cloud.pass_token_login(accepted=False)
-    connector = await XiaomiCloudConnector.from_config(stored_config(), cloud.session_creator)
+    connector = await XiaomiCloudClient.from_config(stored_config(), cloud.session_creator)
 
     assert await connector.renew_session() is False
     assert connector.to_config().service_token == "old-service-token"
@@ -103,7 +88,7 @@ async def test_renew_session_returns_false_when_pass_token_rejected() -> None:
 
 async def test_renew_session_without_pass_token_does_not_call_xiaomi() -> None:
     cloud = FakeXiaomiCloud()
-    connector = await XiaomiCloudConnector.from_config(stored_config(pass_token=None), cloud.session_creator)
+    connector = await XiaomiCloudClient.from_config(stored_config(pass_token=None), cloud.session_creator)
 
     assert await connector.renew_session() is False
     assert cloud.requests == []
@@ -116,7 +101,7 @@ async def test_renew_session_network_error_is_a_connection_failure() -> None:
         raise TimeoutError()
 
     cloud.on("GET", SERVICE_LOGIN, timeout)
-    connector = await XiaomiCloudConnector.from_config(stored_config(), cloud.session_creator)
+    connector = await XiaomiCloudClient.from_config(stored_config(), cloud.session_creator)
 
     with pytest.raises(FailedConnectionException):
         await connector.renew_session()
@@ -129,7 +114,7 @@ async def test_login_timeout_is_a_connection_failure_not_bad_credentials() -> No
         raise TimeoutError()
 
     cloud.on("GET", SERVICE_LOGIN, timeout)
-    connector = XiaomiCloudConnector(cloud.session_creator, server="de")
+    connector = XiaomiCloudClient(cloud.session_creator, server="de")
 
     with pytest.raises(FailedConnectionException):
         await connector.login_with_credentials("user@example.com", "made-up-password")
@@ -138,7 +123,7 @@ async def test_login_timeout_is_a_connection_failure_not_bad_credentials() -> No
 async def test_api_401_raises_session_expired() -> None:
     cloud = FakeXiaomiCloud()
     cloud.encrypted_api("/v2/home/get_interim_file_url", {"result": {"url": "x"}})
-    connector = await XiaomiCloudConnector.from_config(stored_config(), cloud.session_creator)
+    connector = await XiaomiCloudClient.from_config(stored_config(), cloud.session_creator)
 
     with pytest.raises(SessionExpiredException):
         await connector.execute_api_call_encrypted(f"{API}/v2/home/get_interim_file_url", {"data": "{}"})
@@ -151,7 +136,7 @@ async def test_api_timeout_raises_connection_failure() -> None:
         raise TimeoutError()
 
     cloud.on("POST", f"{API}/v2/home/get_interim_file_url", timeout)
-    connector = await XiaomiCloudConnector.from_config(stored_config(), cloud.session_creator)
+    connector = await XiaomiCloudClient.from_config(stored_config(), cloud.session_creator)
 
     with pytest.raises(FailedConnectionException):
         await connector.execute_api_call_encrypted(f"{API}/v2/home/get_interim_file_url", {"data": "{}"})
@@ -169,7 +154,7 @@ async def test_api_plain_auth_error_body_raises_session_expired(body: str) -> No
     """
     cloud = FakeXiaomiCloud()
     cloud.on("POST", f"{API}/v2/home/get_interim_file_url", lambda r: FakeResponse(body=body))
-    connector = await XiaomiCloudConnector.from_config(stored_config(), cloud.session_creator)
+    connector = await XiaomiCloudClient.from_config(stored_config(), cloud.session_creator)
 
     with pytest.raises(SessionExpiredException):
         await connector.execute_api_call_encrypted(f"{API}/v2/home/get_interim_file_url", {"data": "{}"})
@@ -179,7 +164,7 @@ async def test_captcha_exception_never_renders_image_bytes() -> None:
     cloud = FakeXiaomiCloud()
     cloud.pass_token_login(accepted=False)
     cloud.password_login("captcha")
-    connector = XiaomiCloudConnector(cloud.session_creator, server="de")
+    connector = XiaomiCloudClient(cloud.session_creator, server="de")
 
     with pytest.raises(CaptchaRequiredException) as info:
         await connector.login_with_credentials("user@example.com", "made-up-password")
@@ -195,7 +180,7 @@ async def test_two_factor_exception_message_carries_the_link_but_no_headers(capl
     cloud = FakeXiaomiCloud()
     cloud.pass_token_login(accepted=False)
     cloud.password_login("two_factor")
-    connector = XiaomiCloudConnector(cloud.session_creator, server="de")
+    connector = XiaomiCloudClient(cloud.session_creator, server="de")
 
     with caplog.at_level(logging.DEBUG), pytest.raises(TwoFactorAuthRequiredException) as info:
         await connector.login_with_credentials("user@example.com", "made-up-password")
@@ -210,7 +195,7 @@ async def test_debug_log_does_not_contain_session_secrets(caplog) -> None:
     cloud.pass_token_login()
     cloud.password_login("ok")
     cloud.sts_issuing("renewed-service-token")
-    connector = await XiaomiCloudConnector.from_config(stored_config(), cloud.session_creator)
+    connector = await XiaomiCloudClient.from_config(stored_config(), cloud.session_creator)
 
     with caplog.at_level(logging.DEBUG):
         await connector.renew_session()

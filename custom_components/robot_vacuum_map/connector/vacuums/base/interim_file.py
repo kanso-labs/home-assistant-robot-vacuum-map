@@ -6,7 +6,7 @@ from .vacuum_base import BaseXiaomiCloudVacuum, VacuumConfig
 from ...utils.dict_operations import path_extractor
 
 
-class BaseXiaomiCloudVacuumV2(BaseXiaomiCloudVacuum, ABC):
+class BaseInterimFileVacuum(BaseXiaomiCloudVacuum, ABC):
     last_used_url: str | None = None
 
     def __init__(self: Self, vacuum_config: VacuumConfig) -> None:
@@ -18,12 +18,12 @@ class BaseXiaomiCloudVacuumV2(BaseXiaomiCloudVacuum, ABC):
         return {}
 
     async def get_map_url(self: Self, map_name: str) -> str | None:
-        url = self._connector.get_api_url(self._server) + '/v2/home/get_interim_file_url'
+        url = self._client.get_api_url(self._server) + '/v2/home/get_interim_file_url'
         self.last_used_url = url
         params = {
             "data": f'{{"obj_name":"{self._user_id}/{self._device_id}/{map_name}"}}'
         }
-        api_response = await self._connector.execute_api_call_encrypted(url, params)
+        api_response = await self._call_api(url, params)
         signed = path_extractor(api_response, "result.url")
         if signed is not None:
             self._record_health(
@@ -52,13 +52,13 @@ class BaseXiaomiCloudVacuumV2(BaseXiaomiCloudVacuum, ABC):
         return None
 
     async def get_fallback_map_url(self: Self, map_name: str, obj_name: str | None = None) -> str | None:
-        url = self._connector.get_api_url(self._server) + '/v2/home/get_interim_file_url_pro'
+        url = self._client.get_api_url(self._server) + '/v2/home/get_interim_file_url_pro'
         self.last_used_url = url
         params = {
             "data": json.dumps({"obj_name": obj_name or f"{self._user_id}/{self._device_id}/{map_name}"},
                                separators=(",", ":"))
         }
-        api_response = await self._connector.execute_api_call_encrypted(url, params)
+        api_response = await self._call_api(url, params)
         return path_extractor(api_response, "result.url")
 
     def additional_data(self: Self) -> dict[str, Any]:

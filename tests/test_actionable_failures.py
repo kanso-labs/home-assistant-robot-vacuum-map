@@ -22,6 +22,7 @@ from miio.exceptions import DeviceException
 
 from custom_components.robot_vacuum_map.connector.utils.exceptions import (
     CaptchaRequiredException,
+    CloudRefusedException,
     DeviceNotFoundException,
     FailedConnectionException,
     FailedLoginException,
@@ -35,21 +36,22 @@ from custom_components.robot_vacuum_map.connector.utils.exceptions import (
     QrLoginTimeoutException,
     RetryLaterException,
     SessionExpiredException,
+    SessionRefusedException,
     TwoFactorAuthRequiredException,
     UnexpectedResponseError,
     VacuumUnreachableException,
     VerificationIncompleteException,
 )
-from custom_components.robot_vacuum_map.connector.xiaomi_cloud.connector import XiaomiCloudConnector
+from custom_components.robot_vacuum_map.connector.xiaomi_cloud.client import XiaomiCloudClient
 from custom_components.robot_vacuum_map.const import DOMAIN
 from custom_components.robot_vacuum_map.coordinator import (
     XiaomiCloudMapExtractorDataUpdateCoordinator,
 )
 
-from .conftest import make_device
 from .const import PASSWORD, USERNAME
 from .fake_xiaomi import API, FakeResponse
-from .test_session_lifecycle import DEVICE_ID, list_vacuum_in, vacuum_cloud
+from .cloud import DEVICE_ID, list_vacuum_in, other_regions_empty, stored_session, vacuum_cloud
+from .entries import make_device
 
 pytestmark = pytest.mark.usefixtures("no_store")
 
@@ -70,6 +72,7 @@ LOGIN_ERRORS = {
     "raw connection error": (ClientConnectionError(), "cannot_connect"),
     "unexpected answer": (KeyError("ssecurity"), "unexpected_response"),
     "other connector error": (FailedMapDownloadException(), "cloud_login_error"),
+    "Xiaomi answers and refuses": (CloudRefusedException(426, "account"), "cloud_refused"),
 }
 
 # A wrong password found out at the captcha step can only be fixed on the credentials form (#712).
@@ -91,6 +94,8 @@ DEVICE_LIST_ERRORS = {
     "login refused": (FailedLoginException(), "session_rejected"),
     "unexpected answer": (KeyError("result"), "unexpected_response"),
     "other connector error": (DeviceNotFoundException(), "unexpected_response"),
+    "fresh session refused (HTTP 426)": (SessionRefusedException(426), "cloud_refused"),
+    "Xiaomi answers and refuses": (CloudRefusedException(426), "cloud_refused"),
 }
 
 
@@ -200,7 +205,7 @@ async def test_roborock_validation_library_error(hass: HomeAssistant, cloud_conn
     from unittest.mock import patch
 
     with patch(
-        "custom_components.robot_vacuum_map.flow.vacuum.RoborockVacuum.status",
+        "custom_components.robot_vacuum_map.connector.vacuums.vacuum_roborock.RoborockVacuum.status",
         side_effect=DeviceException("timeout"),
     ):
         result = await hass.config_entries.flow.async_configure(
@@ -213,20 +218,12 @@ async def test_roborock_validation_library_error(hass: HomeAssistant, cloud_conn
 # The device list across every region: a region that fails must not read as "no vacuums".
 
 
-def _other_regions_empty(cloud) -> None:
-    for server in ("cn", "us", "ru", "tw", "sg", "in", "i2"):
-        host = "https://api.io.mi.com/app" if server == "cn" else f"https://{server}.api.io.mi.com/app"
-        cloud.on("POST", f"{host}/v2/homeroom/gethome",
-                 lambda r: FakeResponse(status=200, body='{"code": 0, "result": {"homelist": []}}'))
-
-
-async def _logged_in(cloud) -> XiaomiCloudConnector:
-    from .test_session_lifecycle import stored_session
+async def _logged_in(cloud) -> XiaomiCloudClient:
     import datetime
 
     session = stored_session(expires_in=datetime.timedelta(days=20))
     cloud.valid_service_tokens.add(session.service_token)
-    return await XiaomiCloudConnector.from_config(session, cloud.session_creator)
+    return await XiaomiCloudClient.from_config(session, cloud.session_creator)
 
 
 async def test_device_list_finds_vacuum_although_other_regions_fail() -> None:
@@ -251,7 +248,7 @@ async def test_vacuum_listed_in_several_regions_is_never_picked_by_list_order(
 ) -> None:
     """#75: Xiaomi can list one vacuum in cn and in the region it is bound to."""
     cloud = vacuum_cloud()
-    _other_regions_empty(cloud)
+    other_regions_empty(cloud)
     list_vacuum_in(cloud, "cn", **cn_listing)
     connector = await _logged_in(cloud)
 
@@ -262,7 +259,7 @@ async def test_vacuum_listed_in_several_regions_is_never_picked_by_list_order(
 
 async def test_device_list_of_an_account_without_vacuums_is_empty() -> None:
     cloud = vacuum_cloud()
-    _other_regions_empty(cloud)
+    other_regions_empty(cloud)
     cloud.encrypted_api("/v2/homeroom/gethome", {"result": {"homelist": []}})
     connector = await _logged_in(cloud)
 
@@ -271,7 +268,7 @@ async def test_device_list_of_an_account_without_vacuums_is_empty() -> None:
 
 async def test_device_list_with_the_region_down_is_an_outage_not_an_empty_account() -> None:
     cloud = vacuum_cloud()
-    _other_regions_empty(cloud)
+    other_regions_empty(cloud)
     cloud.on("POST", f"{API}/v2/homeroom/gethome", lambda r: FakeResponse(status=502, body="<html/>"))
     connector = await _logged_in(cloud)
 
@@ -281,7 +278,7 @@ async def test_device_list_with_the_region_down_is_an_outage_not_an_empty_accoun
 
 async def test_device_list_with_a_broken_home_answer_is_an_outage() -> None:
     cloud = vacuum_cloud()
-    _other_regions_empty(cloud)
+    other_regions_empty(cloud)
     cloud.encrypted_api("/v2/home/home_device_list", {"code": 0})  # no "result"
     connector = await _logged_in(cloud)
 
@@ -302,7 +299,6 @@ COORDINATOR_ERRORS = {
     "QR timeout (login error)": (QrLoginTimeoutException(), ConfigEntryAuthFailed, "session_expired"),
     "raw timeout": (TimeoutError(), UpdateFailed, "cloud_unavailable"),
     "raw connection error": (ClientConnectionError(), UpdateFailed, "cloud_unavailable"),
-    "vacuum unreachable (python-miio)": (DeviceException("timeout"), UpdateFailed, "vacuum_unreachable"),
     "vacuum unreachable on the LAN and the cloud": (
         VacuumUnreachableException("DeviceException"), UpdateFailed, "vacuum_unreachable"),
     "unexpected answer": (KeyError("result"), UpdateFailed, "unexpected_error"),
@@ -347,7 +343,7 @@ async def test_map_saving_off_says_what_to_do(hass: HomeAssistant) -> None:
 
 
 async def _reauth_with_saved_credentials(hass: HomeAssistant) -> dict:
-    from pytest_homeassistant.common import MockConfigEntry
+    from .harness import MockConfigEntry
 
     from .const import ENTRY_DATA, MAC
 
@@ -382,7 +378,10 @@ async def test_reauth_device_list_errors(
 
     _assert_form_error(result, "devices_failed", error)
     result = await hass.config_entries.flow.async_configure(result["flow_id"], {})
-    assert result["step_id"] == ("auth_method_selection" if error == "session_rejected" else "confirm_data")
+    if error == "session_rejected":
+        assert result["step_id"] == "auth_method_selection"
+    else:
+        assert result["reason"] == "reauth_successful"  # reauth only logs in: no form for the vacuum follows
 
 
 async def test_session_that_cannot_be_saved_shows_error_and_retries(

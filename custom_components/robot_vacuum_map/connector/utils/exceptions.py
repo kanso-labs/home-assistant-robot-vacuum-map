@@ -2,17 +2,26 @@ import re
 from abc import ABC
 from dataclasses import dataclass, field
 
-from miio.exceptions import DeviceException
-
 # A URL's query string: aiohttp quotes the whole request URL in its errors ("Connection timeout to
 # host https://...?signature=...&ssecurity=..."), and the encrypted API and STS calls carry the
 # session's secrets there.
 _URL_QUERY = re.compile(r"(\b[a-z][a-z0-9+.-]*://[^\s?#'\"<>]*)\?[^\s'\"<>]*", re.IGNORECASE)
+# The Xiaomi device id in the path of a cloud RPC call (`/v2/home/rpc/<did>`).
+_RPC_DEVICE_ID = re.compile(r"(/rpc/)[^/\s?#'\"<>]+", re.IGNORECASE)
+DEVICE_ID_PLACEHOLDER = "<device id>"
 
 
-def redact_url_queries(text: str) -> str:
-    """`text` with every URL's query string removed; the host and path stay for debugging."""
-    return _URL_QUERY.sub(r"\1?<redacted>", text)
+def redact_urls(text: str) -> str:
+    """`text` with every URL's query string and RPC device id removed; the host and path stay for debugging."""
+    without_queries = _URL_QUERY.sub(r"\1?<redacted>", text)  # first: the placeholder ends a URL match
+    return _RPC_DEVICE_ID.sub(rf"\1{DEVICE_ID_PLACEHOLDER}", without_queries)
+
+
+def redact_device_id(text: str, device_id: str | int | None) -> str:
+    """`text` without the Xiaomi device id, e.g. Roborock's map name `robomap%2F<did>%2F4`."""
+    if device_id is None or not str(device_id):
+        return text
+    return text.replace(str(device_id), DEVICE_ID_PLACEHOLDER)
 
 
 class XiaomiCloudMapExtractorException(Exception, ABC):
@@ -37,10 +46,7 @@ class FailedConnectionException(XiaomiCloudMapExtractorException):
         self.__suppress_context__ = True
 
     def __str__(self) -> str:
-        if isinstance(self.base_exception, DeviceException):
-            # python-miio names the vacuum's address in its messages: the kind of failure is enough.
-            return f"Could not connect to the vacuum: {type(self.base_exception).__name__}"
-        reason = redact_url_queries(str(self.base_exception))
+        reason = redact_urls(str(self.base_exception))
         return f"Could not connect to Xiaomi Cloud: {type(self.base_exception).__name__} {reason}".strip()
 
 
@@ -58,10 +64,13 @@ class UnexpectedResponseError(Exception):
 class RetryLaterException(XiaomiCloudMapExtractorException):
     """A password login failed moments ago; trying again now would only make Xiaomi ask for a captcha."""
 
-    def __init__(self, retry_after: float | None = None) -> None:
+    def __init__(self, retry_after: float | None = None, cause: str | None = None) -> None:
         super().__init__()
         # Seconds until the login may be tried again; None when unknown.
         self.retry_after = retry_after
+        # Why the last password login failed (`cloud_session._login_failure_reason`): "cloud_unavailable"
+        # when Xiaomi Cloud did not answer, so the update keeps the last map instead of failing.
+        self.cause = cause
 
     def __str__(self) -> str:
         return "Waiting before logging in to Xiaomi Cloud again"
@@ -96,8 +105,53 @@ class SessionExpiredException(FailedLoginException):
         return "Xiaomi Cloud session expired"
 
 
+class SessionRefusedException(SessionExpiredException):
+    """Xiaomi answered the encrypted API with a refusal that is no outage (a 4xx such as HTTP 426).
+
+    Not "could not be reached": waiting would not help. The session is recovered once like a rejected
+    one; when even a fresh session is refused, the update ends in CloudRefusedException.
+    """
+
+    def __init__(self, status: int) -> None:
+        super().__init__(status)
+        self.status = status
+
+    def __str__(self) -> str:
+        return f"Xiaomi Cloud refused the request (HTTP {self.status})"
+
+
+class CloudRefusedException(XiaomiCloudMapExtractorException):
+    """Xiaomi keeps refusing requests although it answers, also with a renewed or fresh session.
+
+    Neither an outage (waiting does not help) nor a reason to log in again on every update: Repairs
+    explains it (`cloud_refused`). `where` is the part of Xiaomi Cloud that refused: "api" (the Mi Home
+    API) or "account" (the account server that logs in and renews sessions).
+    """
+
+    def __init__(self, status: int, where: str = "api", after: str | None = None) -> None:
+        super().__init__(status, where)
+        self.status = status
+        self.where = where
+        # What was tried before giving up, for diagnostics: "renewal", "password_login" or "earlier_login".
+        self.after = after
+
+    def __str__(self) -> str:
+        return f"Xiaomi Cloud refused the request (HTTP {self.status})"
+
+
 class InvalidDeviceTokenException(XiaomiCloudMapExtractorException):
-    pass
+    """The vacuum refused the configured token on the local network (it changes after a reset or re-pairing).
+
+    Raised in place of python-miio's error, which names the vacuum's address; `error_type` is its kind.
+    """
+
+    def __init__(self, error_type: str | None = None) -> None:
+        super().__init__()
+        self.error_type = error_type
+
+
+class MapFailedTokenRefusedException(InvalidDeviceTokenException):
+    """The cloud stood in for a vacuum that refused the token, and that gave no map: a shown map stays."""
 
 
 class VacuumUnreachableException(XiaomiCloudMapExtractorException):
@@ -106,7 +160,7 @@ class VacuumUnreachableException(XiaomiCloudMapExtractorException):
     Raised in place of python-miio's error, which names the vacuum's address.
     """
 
-    def __init__(self, error_type: str) -> None:
+    def __init__(self, error_type: str | None) -> None:
         super().__init__(error_type)
         self.error_type = error_type
 
@@ -114,12 +168,32 @@ class VacuumUnreachableException(XiaomiCloudMapExtractorException):
         return f"The vacuum did not answer on the local network ({self.error_type})"
 
 
+class VacuumRefusedCommandException(VacuumUnreachableException):
+    """The vacuum answered on the local network, with an error instead of what was asked for (a command it
+    does not know). Handled like no answer where only the value matters; it is on the network, though.
+    Never shown: every caller turns it into the failure it means there."""
+
+
 class FailedMapDownloadException(XiaomiCloudMapExtractorException):
     pass
 
 
+class MapNameLookupFailedException(FailedMapDownloadException):
+    """Nothing usable answered which map to download: neither a map name nor "not uploaded"."""
+
+
 class MapNotUploadedException(FailedMapDownloadException):
-    """The vacuum names no map to download (a Roborock's "retry"): it has not uploaded one to Xiaomi Cloud."""
+    """The vacuum names no map to download (a Roborock's "retry"): it has not uploaded one to Xiaomi Cloud.
+
+    `explicit`: the vacuum said so itself (a value in the vendor's `missing_map_names`), rather than
+    giving no usable answer (none, empty, or not answering on the local network).
+    `recorded`: the vendor already recorded why in the health record (off the LAN, no response).
+    """
+
+    def __init__(self, explicit: bool = False, recorded: bool = False) -> None:
+        super().__init__()
+        self.explicit = explicit
+        self.recorded = recorded
 
     def __str__(self) -> str:
         return "The vacuum has not uploaded a map to Xiaomi Cloud"

@@ -10,12 +10,16 @@ from .vacuums.vacuum_viomi import ViomiCloudVacuum
 from .vacuums.vacuum_ijai import IjaiCloudVacuum
 from .vacuums.vacuum_xiaomi_extended import ExtendedXiaomiCloudVacuum
 
-AVAILABLE_VACUUM_PLATFORMS: dict[VacuumApi, type[BaseXiaomiCloudVacuum]] = {v.vacuum_platform(): v for v in [
+_VENDOR_CLASSES: tuple[type[BaseXiaomiCloudVacuum], ...] = (
     RoborockCloudVacuum,
     ViomiCloudVacuum,
     RoidmiCloudVacuum,
     DreameCloudVacuum,
     IjaiCloudVacuum,
     ExtendedXiaomiCloudVacuum,
-    UnsupportedCloudVacuum
-]}
+    UnsupportedCloudVacuum,
+)
+
+AVAILABLE_VACUUM_PLATFORMS: dict[VacuumApi, type[BaseXiaomiCloudVacuum]] = {
+    v.vacuum_platform(): v for v in _VENDOR_CLASSES
+}

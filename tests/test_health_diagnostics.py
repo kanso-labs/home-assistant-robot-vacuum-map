@@ -18,9 +18,7 @@ from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.update_coordinator import UpdateFailed
 from homeassistant.setup import async_setup_component
 from miio.exceptions import DeviceException
-from pytest_homeassistant.common import MockConfigEntry
-from pytest_homeassistant.components.diagnostics import get_diagnostics_for_config_entry
-from pytest_homeassistant.typing import ClientSessionGenerator
+from .harness import ClientSessionGenerator, get_diagnostics_for_config_entry, MockConfigEntry
 from vacuum_map_parser_base.map_data import MapData
 
 from custom_components.robot_vacuum_map.connector import XiaomiCloudMapExtractorConnector
@@ -45,17 +43,8 @@ from .ijai_map import MAC as IJAI_MAC
 from .ijai_map import WIFI_SN, encrypt_map, map_key
 from .log_secrets import MAP_URL_SIGNATURE
 from .original_entries import OPTIONS
-from .test_session_lifecycle import (
-    DEVICE_ID,
-    MAP_URL,
-    SessionSaver,
-    make_connector,
-    map_configuration,
-    stored_session,
-    vacuum_cloud,
-)
-from .test_vacuum_xiaomi import encrypt_xiaomi_map
-from .test_xiaomi_live_data import fixture_map
+from .cloud import DEVICE_ID, make_connector, map_configuration, MAP_URL, SessionSaver, stored_session, vacuum_cloud
+from .xiaomi_map import encrypt_xiaomi_map, fixture_map
 
 
 def test_health_recorder_transitions_dedup_bounds_and_primitives() -> None:
@@ -133,6 +122,35 @@ def test_health_recorder_transitions_dedup_bounds_and_primitives() -> None:
     snap = recorder.as_dict()
     assert len(snap["recent_events"]) == 40
     assert snap["recent_events"][-1]["reason"] == "err_59"
+
+
+def test_two_stages_failing_every_update_keep_earlier_events() -> None:
+    """#80 council: an S40 Pro while cleaning fails `live_trajectory` (404) and `map_path` at every
+    update. Alternating, they never merged and pushed every earlier event out in ~20 updates."""
+    recorder = HealthRecorder()
+    recorder.record("cloud_session", "failed", "http_426")
+    recorder.record("cloud_session", "ok", "ok")
+    for _ in range(30):
+        recorder.record("live_trajectory", "failed", "http_404")
+        recorder.record("map_path", "failed", "unknown_format", {"length": 107})
+
+    events = recorder.as_dict()["recent_events"]
+    assert [(e["stage"], e["status"], e["count"]) for e in events] == [
+        ("cloud_session", "failed", 1),
+        ("cloud_session", "ok", 1),
+        ("live_trajectory", "failed", 30),
+        ("map_path", "failed", 30),
+    ]
+
+
+def test_an_outcome_after_another_of_its_stage_is_a_new_event() -> None:
+    """Merging looks past other stages only: a stage's own failure, recovery, failure stays in order."""
+    recorder = HealthRecorder()
+    recorder.record("map_path", "failed", "unknown_format")
+    recorder.record("map_path", "ok", "ok")
+    recorder.record("map_path", "failed", "unknown_format")
+
+    assert [e["status"] for e in recorder.as_dict()["recent_events"]] == ["failed", "ok", "failed"]
 
 
 async def test_diagnostics_includes_health_context_repairs_and_redacts_did_and_2fa(
@@ -451,3 +469,52 @@ async def test_failed_update_records_why_it_failed(error: Exception, outcome: st
     updates = connector.health.as_dict()["updates"]
     assert updates["failed"] == 1
     assert updates["last_outcome"] == outcome
+
+
+def test_map_name_requests_count_answers_per_window_and_the_not_uploaded_run(freezer) -> None:
+    """#135: a report could not tell how often the vacuum was asked for its map, nor since when it said
+    "not uploaded": the record now counts map-name lookups by answer for the last hour and day, and
+    the current run of "not uploaded" answers since the last named map."""
+    freezer.move_to("2026-12-11T12:00:00Z")
+    health = HealthRecorder()
+    assert health.as_dict()["map_name_requests"] == {
+        "last_1h": {"named": 0, "not_uploaded": 0, "not_uploaded_idle": 0, "no_answer": 0},
+        "last_24h": {"named": 0, "not_uploaded": 0, "not_uploaded_idle": 0, "no_answer": 0},
+        "last_named_at": None,
+        "not_uploaded_since": None,
+        "not_uploaded_in_a_row": 0,
+    }
+
+    health.record_map_name_request("named")
+    freezer.tick(datetime.timedelta(hours=2))
+    health.record_map_name_request("not_uploaded")
+    freezer.tick(datetime.timedelta(minutes=5))
+    health.record_map_name_request("no_answer")  # off the LAN: the run goes on
+    health.record_map_name_request("not_uploaded_idle")  # docked, map kept: neither counted nor ended
+    health.record_map_name_request("not_uploaded")
+
+    requests = health.as_dict()["map_name_requests"]
+    assert requests["last_1h"] == {"named": 0, "not_uploaded": 2, "not_uploaded_idle": 1, "no_answer": 1}
+    assert requests["last_24h"] == {"named": 1, "not_uploaded": 2, "not_uploaded_idle": 1, "no_answer": 1}
+    assert requests["last_named_at"] == "2026-12-11T12:00:00Z"
+    assert requests["not_uploaded_since"] == "2026-12-11T14:00:00Z"
+    assert requests["not_uploaded_in_a_row"] == 2
+
+    freezer.tick(datetime.timedelta(hours=23))
+    health.record_map_name_request("named")
+    requests = health.as_dict()["map_name_requests"]
+    assert requests["last_24h"] == {"named": 1, "not_uploaded": 2, "not_uploaded_idle": 1, "no_answer": 1}
+    assert (requests["not_uploaded_since"], requests["not_uploaded_in_a_row"]) == (None, 0)
+    assert requests["last_named_at"] == "2026-12-12T13:05:00Z"
+
+
+def test_map_name_requests_stay_bounded(freezer) -> None:
+    freezer.move_to("2026-12-11T12:00:00Z")
+    health = HealthRecorder()
+    for _ in range(3 * 24 * 60):
+        health.record_map_name_request("not_uploaded")
+        health.record_map_name_request("not_uploaded")
+        freezer.tick(datetime.timedelta(minutes=1))
+
+    assert len(health._map_name_buckets) == 24 * 60
+    assert health.as_dict()["map_name_requests"]["last_24h"]["not_uploaded"] == 2 * (24 * 60 - 1)

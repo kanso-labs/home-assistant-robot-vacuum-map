@@ -7,20 +7,19 @@
   doesn't have the vacuum. When Xiaomi lists the vacuum in several regions, `pick_listing` chooses
   one, and the user picks the region only when the cloud can't tell. When the settings already match
   but Xiaomi lists the vacuum offline, the fix is the vacuum's own connection, and the flow says so.
+- `cloud_refused`: one confirm starts reauth, the only thing left to try in Home Assistant.
 """
 
 from __future__ import annotations
 
 import voluptuous as vol
-from homeassistant.components.repairs import RepairsFlow
+from homeassistant.components.repairs import RepairsFlow, RepairsFlowResult
 from homeassistant.config_entries import ConfigEntry, ConfigEntryState
 from aiohttp import ClientError, ClientSession
 from homeassistant.const import CONF_DEVICE_ID, CONF_HOST, CONF_MAC, CONF_TOKEN
 from homeassistant.core import HomeAssistant
-from homeassistant.data_entry_flow import FlowResult
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.aiohttp_client import async_create_clientsession
-from homeassistant.helpers.device_registry import format_mac
 from homeassistant.helpers.selector import (
     SelectOptionDict,
     SelectSelector,
@@ -28,23 +27,16 @@ from homeassistant.helpers.selector import (
     SelectSelectorMode,
 )
 
-from .connector.utils.exceptions import (
-    FailedConnectionException,
-    FailedLoginException,
-    SessionExpiredException,
-)
+from .connector.cloud_session import CloudSession, StoredSessionOnly
+from .connector.utils.exceptions import CloudRefusedException, FailedConnectionException, FailedLoginException
 from .connector.vacuums.base.model import VacuumApi
-from .connector.xiaomi_cloud.connector import XiaomiCloudConnector, XiaomiCloudDeviceInfo, pick_listing
+from .connector.xiaomi_cloud.client import XiaomiCloudClientConfig, XiaomiCloudDeviceInfo, pick_listing
 from .const import CONF_SERVER, CONF_USED_MAP_API, DOMAIN
 from .flow.errors import valid_token
-from .issues import LAN_FAILURES, PERSISTENT_FAILURES, vacuum_name
+from .flow.match import listings_of, same_value
+from .issues import CLOUD_REFUSED, LAN_FAILURES, PERSISTENT_FAILURES, vacuum_name
 from .store import restore_connector_config, save_connector_config
-
-
-def _same_value(value: object) -> object:
-    """A stored or listed value as compared: a hex token typed in capitals or a host with spaces
-    around it (v2 YAML) is the same as the cloud's."""
-    return value.strip().lower() if isinstance(value, str) else value
+from .issues import async_check_settings
 
 
 class WrongMapFormatRepairFlow(RepairsFlow):
@@ -54,15 +46,16 @@ class WrongMapFormatRepairFlow(RepairsFlow):
         self._entry_id = entry_id
         self._detected_api = VacuumApi(detected_api)
 
-    async def async_step_init(self, user_input: dict[str, str] | None = None) -> FlowResult:
+    async def async_step_init(self, user_input: dict[str, str] | None = None) -> RepairsFlowResult:
         return await self.async_step_confirm()
 
-    async def async_step_confirm(self, user_input: dict[str, str] | None = None) -> FlowResult:
+    async def async_step_confirm(self, user_input: dict[str, str] | None = None) -> RepairsFlowResult:
         entry = self.hass.config_entries.async_get_known_entry(self._entry_id)
         if user_input is not None:
             self.hass.config_entries.async_update_entry(
                 entry, data={**entry.data, CONF_USED_MAP_API: self._detected_api.value}
             )
+            async_check_settings(self.hass, entry)
             # A loaded entry reloads through its update listener; one still retrying setup has none.
             if entry.state is not ConfigEntryState.LOADED:
                 self.hass.config_entries.async_schedule_reload(entry.entry_id)
@@ -100,16 +93,18 @@ class VacuumLookupRepairFlow(RepairsFlow):
             "host": (device.local_ip if device else None) or str(entry.data.get(CONF_HOST)),
         }
 
-    async def async_step_init(self, user_input: dict[str, str] | None = None) -> FlowResult:
+    async def async_step_init(self, user_input: dict[str, str] | None = None) -> RepairsFlowResult:
         try:
             self._listings = await self._find_vacuum()
-        except (FailedLoginException, FailedConnectionException, ClientError, TimeoutError) as err:
+        except (
+            FailedLoginException, FailedConnectionException, CloudRefusedException, ClientError, TimeoutError
+        ) as err:
             if self._failure in LAN_FAILURES:
                 # The vacuum's own settings can be typed in without the cloud.
                 return await self.async_step_vacuum()
             if isinstance(err, FailedLoginException):
                 return await self.async_step_login_needed()
-            self._error = "cannot_connect"
+            self._error = "cloud_refused" if isinstance(err, CloudRefusedException) else "cannot_connect"
             return await self.async_step_lookup_failed()
         self._device = pick_listing(self._listings, self._entry.data.get(CONF_SERVER))
         if self._failure in LAN_FAILURES:
@@ -128,28 +123,23 @@ class VacuumLookupRepairFlow(RepairsFlow):
     async def _find_vacuum(self) -> list[XiaomiCloudDeviceInfo]:
         entry = self._entry
         mac = entry.data.get(CONF_MAC)
-        config = await restore_connector_config(self.hass, mac) if mac else None
-        if config is None:
+        if not mac or (config := await restore_connector_config(self.hass, mac)) is None:
             raise FailedLoginException()
 
         def session_creator() -> ClientSession:
             return async_create_clientsession(self.hass)
 
-        connector = await XiaomiCloudConnector.from_config(config, session_creator)
-        try:
-            devices = await connector.get_devices()
-        except SessionExpiredException:
-            if not await connector.renew_session():
-                raise
-            await save_connector_config(self.hass, mac, connector.to_config())
-            devices = await connector.get_devices()
-        device_id = entry.data.get(CONF_DEVICE_ID)
-        if by_id := [d for d in devices if d.device_id == device_id]:
-            return by_id
-        return [d for d in devices if d.mac and format_mac(d.mac) == format_mac(mac)]
+        async def save(session: XiaomiCloudClientConfig) -> None:
+            await save_connector_config(self.hass, mac, session)
+
+        # The stored session, renewed with its passToken when needed; a password login is left to reauth.
+        cloud = CloudSession(session_creator, StoredSessionOnly(config.server), config, save)
+        devices = await cloud.call(lambda client: client.get_devices())
+        return listings_of(devices, entry.data.get(CONF_DEVICE_ID), mac)
 
     def _cloud_values(self) -> dict[str, str]:
         device = self._device
+        assert device is not None  # asked only once the cloud has listed the vacuum
         values = {CONF_SERVER: device.server, CONF_DEVICE_ID: device.device_id}
         if device.local_ip:
             values[CONF_HOST] = device.local_ip
@@ -160,24 +150,25 @@ class VacuumLookupRepairFlow(RepairsFlow):
     def _cloud_changes(self) -> bool:
         """Whether the cloud lists other values than the stored ones, written as v2 YAML may have them."""
         data = self._entry.data
-        return any(_same_value(data.get(key)) != _same_value(value) for key, value in self._cloud_values().items())
+        return any(same_value(data.get(key)) != same_value(value) for key, value in self._cloud_values().items())
 
-    def _apply(self, values: dict[str, str]) -> FlowResult:
+    def _apply(self, values: dict[str, str]) -> RepairsFlowResult:
         entry = self._entry
         self.hass.config_entries.async_update_entry(entry, data={**entry.data, **values})
+        async_check_settings(self.hass, entry)
         # A loaded entry reloads through its update listener; one still retrying setup has none.
         if entry.state is not ConfigEntryState.LOADED:
             self.hass.config_entries.async_schedule_reload(entry.entry_id)
         return self.async_create_entry(data={})
 
-    async def async_step_confirm_device(self, user_input: dict[str, str] | None = None) -> FlowResult:
+    async def async_step_confirm_device(self, user_input: dict[str, str] | None = None) -> RepairsFlowResult:
         if user_input is not None:
             return self._apply(self._cloud_values())
         return self.async_show_form(
             step_id="confirm_device", data_schema=vol.Schema({}), description_placeholders=self._placeholders()
         )
 
-    async def async_step_select_region(self, user_input: dict[str, str] | None = None) -> FlowResult:
+    async def async_step_select_region(self, user_input: dict[str, str] | None = None) -> RepairsFlowResult:
         """Xiaomi lists the vacuum in several regions and can't tell which one it uses: the user picks."""
         if user_input is not None:
             self._device = next(d for d in self._listings if d.server == user_input[CONF_SERVER])
@@ -196,7 +187,7 @@ class VacuumLookupRepairFlow(RepairsFlow):
             description_placeholders={"name": vacuum_name(self._entry)},
         )
 
-    async def async_step_vacuum(self, user_input: dict[str, str] | None = None) -> FlowResult:
+    async def async_step_vacuum(self, user_input: dict[str, str] | None = None) -> RepairsFlowResult:
         errors: dict[str, str] = {}
         if user_input is not None:
             if (token := valid_token(user_input[CONF_TOKEN])) is None:
@@ -218,21 +209,21 @@ class VacuumLookupRepairFlow(RepairsFlow):
             description_placeholders=self._placeholders(),
         )
 
-    async def async_step_settings_match(self, user_input: dict[str, str] | None = None) -> FlowResult:
+    async def async_step_settings_match(self, user_input: dict[str, str] | None = None) -> RepairsFlowResult:
         if user_input is not None:
             return self.async_create_entry(data={})
         return self.async_show_form(
             step_id="settings_match", data_schema=vol.Schema({}), description_placeholders=self._placeholders()
         )
 
-    async def async_step_vacuum_offline(self, user_input: dict[str, str] | None = None) -> FlowResult:
+    async def async_step_vacuum_offline(self, user_input: dict[str, str] | None = None) -> RepairsFlowResult:
         if user_input is not None:
             return self.async_create_entry(data={})
         return self.async_show_form(
             step_id="vacuum_offline", data_schema=vol.Schema({}), description_placeholders=self._placeholders()
         )
 
-    async def async_step_lookup_failed(self, user_input: dict[str, str] | None = None) -> FlowResult:
+    async def async_step_lookup_failed(self, user_input: dict[str, str] | None = None) -> RepairsFlowResult:
         if user_input is not None:
             return await self.async_step_init()
         return self.async_show_form(
@@ -242,7 +233,7 @@ class VacuumLookupRepairFlow(RepairsFlow):
             description_placeholders=self._placeholders(),
         )
 
-    async def _reauth(self, step_id: str, user_input: dict[str, str] | None) -> FlowResult:
+    async def _reauth(self, step_id: str, user_input: dict[str, str] | None) -> RepairsFlowResult:
         if user_input is not None:
             self._entry.async_start_reauth(self.hass)
             return self.async_create_entry(data={})
@@ -250,17 +241,40 @@ class VacuumLookupRepairFlow(RepairsFlow):
             step_id=step_id, data_schema=vol.Schema({}), description_placeholders=self._placeholders()
         )
 
-    async def async_step_not_in_account(self, user_input: dict[str, str] | None = None) -> FlowResult:
+    async def async_step_not_in_account(self, user_input: dict[str, str] | None = None) -> RepairsFlowResult:
         return await self._reauth("not_in_account", user_input)
 
-    async def async_step_login_needed(self, user_input: dict[str, str] | None = None) -> FlowResult:
+    async def async_step_login_needed(self, user_input: dict[str, str] | None = None) -> RepairsFlowResult:
         return await self._reauth("login_needed", user_input)
+
+
+class CloudRefusedRepairFlow(RepairsFlow):
+    """One confirm starts reauth: logging in again (another account, or by QR code) is left to try."""
+
+    def __init__(self, entry_id: str) -> None:
+        self._entry_id = entry_id
+
+    async def async_step_init(self, user_input: dict[str, str] | None = None) -> RepairsFlowResult:
+        return await self.async_step_confirm()
+
+    async def async_step_confirm(self, user_input: dict[str, str] | None = None) -> RepairsFlowResult:
+        if user_input is not None:
+            self.hass.config_entries.async_get_known_entry(self._entry_id).async_start_reauth(self.hass)
+            return self.async_create_entry(data={})
+        issue = ir.async_get(self.hass).async_get_issue(DOMAIN, self.issue_id)
+        return self.async_show_form(
+            step_id="confirm",
+            data_schema=vol.Schema({}),
+            description_placeholders=issue.translation_placeholders if issue else None,
+        )
 
 
 async def async_create_fix_flow(
     hass: HomeAssistant, issue_id: str, data: dict[str, str | int | float | None] | None
 ) -> RepairsFlow:
     assert data is not None
-    if (failure := data.get("failure")) in PERSISTENT_FAILURES:
+    if (failure := data.get("failure")) == CLOUD_REFUSED:
+        return CloudRefusedRepairFlow(str(data["entry_id"]))
+    if failure in PERSISTENT_FAILURES:
         return VacuumLookupRepairFlow(str(data["entry_id"]), str(failure))
     return WrongMapFormatRepairFlow(str(data["entry_id"]), str(data["detected_api"]))

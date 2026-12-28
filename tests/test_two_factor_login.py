@@ -18,7 +18,7 @@ from custom_components.robot_vacuum_map.connector.utils.exceptions import (
     TwoFactorAuthRequiredException,
     VerificationIncompleteException,
 )
-from custom_components.robot_vacuum_map.connector.xiaomi_cloud.connector import XiaomiCloudConnector
+from custom_components.robot_vacuum_map.connector.xiaomi_cloud.client import XiaomiCloudClient
 
 from .fake_xiaomi import (
     ACCOUNT,
@@ -40,11 +40,11 @@ STS_LINK = f"{STS}?d=verified&clientSign=client-sign-value"
 SERVICE_TOKEN = "verified-service-token"
 
 
-async def _verification_asked(cloud: FakeXiaomiCloud) -> tuple[XiaomiCloudConnector, TwoFactorAuthRequiredException]:
+async def _verification_asked(cloud: FakeXiaomiCloud) -> tuple[XiaomiCloudClient, TwoFactorAuthRequiredException]:
     cloud.pass_token_login(accepted=False)
     cloud.password_login("two_factor")
     cloud.email_verification(SERVICE_TOKEN)
-    connector = XiaomiCloudConnector(cloud.session_creator, server="de")
+    connector = XiaomiCloudClient(cloud.session_creator, server="de")
     with pytest.raises(TwoFactorAuthRequiredException) as verification:
         await connector.login_with_credentials("user@example.com", "made-up-password")
     return connector, verification.value
@@ -168,7 +168,7 @@ async def test_timeout_while_asking_for_the_code_is_a_connection_failure(method,
     cloud.pass_token_login(accepted=False)
     cloud.password_login("two_factor")
     cloud.on(method, endpoint, connection_timeout)
-    connector = XiaomiCloudConnector(cloud.session_creator, server="de")
+    connector = XiaomiCloudClient(cloud.session_creator, server="de")
 
     with pytest.raises(FailedConnectionException):
         await connector.login_with_credentials("user@example.com", "made-up-password")
@@ -197,18 +197,18 @@ async def test_session_end_from_the_expires_date_is_read_as_gmt(monkeypatch: pyt
     monkeypatch.setenv("TZ", "America/New_York")
     time.tzset()
     try:
-        connector = XiaomiCloudConnector(FakeXiaomiCloud().session_creator, server="de")
+        connector = XiaomiCloudClient(FakeXiaomiCloud().session_creator, server="de")
         await connector.create_session()
         end = datetime.datetime.now(datetime.UTC) + datetime.timedelta(days=10)
         cookie = SimpleCookie()
         cookie["userId"] = "2"
         cookie["userId"]["expires"] = end.strftime("%a, %d %b %Y %H:%M:%S GMT")
-        jar = connector._session_data.session.cookie_jar
+        jar = connector._session.data.session.cookie_jar
         jar.clear()
         jar.update_cookies(cookie, URL("https://account.xiaomi.com"))
 
         # Session times are naive local time.
-        remaining = connector._expiration_from_cookies() - datetime.datetime.now()
+        remaining = connector._two_factor.expiration_from_cookies() - datetime.datetime.now()
     finally:
         monkeypatch.undo()  # restores a TZ the runner had set
         time.tzset()

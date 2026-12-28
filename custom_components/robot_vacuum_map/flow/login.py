@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import base64
-import logging
 from asyncio import Task
 from typing import Any, Self
 
@@ -12,6 +11,7 @@ from homeassistant.config_entries import ConfigFlowResult, SOURCE_REAUTH
 from homeassistant.const import CONF_PASSWORD, CONF_USERNAME
 from homeassistant.helpers.aiohttp_client import async_create_clientsession
 
+from . import _LOGGER
 from .base import FlowBase
 from .errors import login_error
 from ..connector.utils.exceptions import (
@@ -24,11 +24,8 @@ from ..connector.utils.exceptions import (
     InvalidTwoFactorCodeException,
     VerificationIncompleteException,
 )
-from ..connector.xiaomi_cloud.connector import XiaomiCloudConnector
+from ..connector.xiaomi_cloud.client import XiaomiCloudClient
 from ..const import CONF_CAPTCHA_CODE, CONF_TWO_FACTOR_CODE
-
-# Logged under the config flow's name, as before the split, so logger settings keep applying.
-_LOGGER = logging.getLogger(f"{__package__.rpartition('.')[0]}.config_flow")
 
 
 class LoginSteps(FlowBase):
@@ -42,6 +39,10 @@ class LoginSteps(FlowBase):
         if not username or not password:
             return None
         return username, password
+
+    def _stored_username(self) -> str | None:
+        """In reauth, the username of the account the entry used, to log in again with."""
+        return self._get_reauth_entry().data.get(CONF_USERNAME) if self.source == SOURCE_REAUTH else None
 
     async def async_step_user(
             self, user_input: dict[str, Any] | None = None
@@ -64,7 +65,9 @@ class LoginSteps(FlowBase):
             self: Self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
         """Log in again with the username and password already stored in the entry."""
-        username, password = self._saved_credentials()
+        saved = self._saved_credentials()
+        assert saved is not None  # the menu offers this step only with saved credentials
+        username, password = saved
         return await self.async_step_auth_credentials({CONF_USERNAME: username, CONF_PASSWORD: password})
 
     async def async_step_auth_credentials(
@@ -72,15 +75,15 @@ class LoginSteps(FlowBase):
     ) -> ConfigFlowResult:
         errors = {}
         if user_input is not None:
-            self._username = user_input.get(CONF_USERNAME)
-            self._password = user_input.get(CONF_PASSWORD)
+            username = self._username = user_input[CONF_USERNAME]
+            password = self._password = user_input[CONF_PASSWORD]
 
             def session_creator() -> ClientSession:
                 return async_create_clientsession(self.hass)
 
-            self._connector = XiaomiCloudConnector(session_creator)
+            self._client = XiaomiCloudClient(session_creator)
             try:
-                if await self._connector.login_with_credentials(self._username, self._password) is None:
+                if await self._client.login_with_credentials(username, password) is None:
                     errors["base"] = "cloud_login_error"
             except CaptchaRequiredException as e:
                 self._captcha_exception = e
@@ -100,7 +103,7 @@ class LoginSteps(FlowBase):
             step_id="auth_credentials",
             data_schema=vol.Schema(
                 {
-                    vol.Required(CONF_USERNAME, default=self._username or vol.UNDEFINED): str,
+                    vol.Required(CONF_USERNAME, default=self._username or self._stored_username() or vol.UNDEFINED): str,
                     vol.Required(CONF_PASSWORD): str
                 }
             ),
@@ -117,11 +120,11 @@ class LoginSteps(FlowBase):
             def session_creator() -> ClientSession:
                 return async_create_clientsession(self.hass)
 
-            self._connector = XiaomiCloudConnector(session_creator)
+            self._client = XiaomiCloudClient(session_creator)
             self._username = None
             self._password = None
             try:
-                qr_image, login_link = await self._connector.login_with_qr_get_code()
+                qr_image, login_link = await self._client.login_with_qr_get_code()
             except FailedConnectionException:
                 self._qr_error = "cannot_connect"
                 return await self.async_step_auth_qr_failed()
@@ -137,7 +140,7 @@ class LoginSteps(FlowBase):
                 "login_link": login_link,
             }
             self._wait_for_login_task = self.hass.async_create_task(
-                self._connector.login_with_qr_wait_for_completion()
+                self._client.login_with_qr_wait_for_completion()
             )
 
         if not self._wait_for_login_task.done():
@@ -185,10 +188,11 @@ class LoginSteps(FlowBase):
         """Captcha verification step."""
         errors: dict[str, str] = {}
 
+        assert self._client is not None and self._captcha_exception is not None  # set by the login it interrupted
         if user_input is not None:
             captcha_code = user_input[CONF_CAPTCHA_CODE]
             try:
-                await self._connector.continue_login_with_captcha(captcha_code)
+                await self._client.continue_login_with_captcha(captcha_code)
                 return await self._after_auth()
             except CaptchaRequiredException as e:
                 errors[CONF_CAPTCHA_CODE] = "invalid_captcha"
@@ -224,6 +228,8 @@ class LoginSteps(FlowBase):
     ) -> ConfigFlowResult:
         """Two-factor auth verification step."""
         errors: dict[str, str] = {}
+        two_factor = self._two_factor_exception
+        assert self._client is not None and two_factor is not None  # set by the login it interrupted
 
         if user_input is not None:
             two_factor_code = (user_input.get(CONF_TWO_FACTOR_CODE) or "").strip()
@@ -233,8 +239,8 @@ class LoginSteps(FlowBase):
                     {CONF_USERNAME: self._username, CONF_PASSWORD: self._password}
                 )
             try:
-                if not await self._connector.continue_login_with_two_factor(
-                        two_factor_code, self._two_factor_exception):
+                if not await self._client.continue_login_with_two_factor(
+                        two_factor_code, two_factor):
                     raise VerificationIncompleteException()
                 return await self._after_auth()
             except TwoFactorAuthRequiredException as e:
@@ -246,7 +252,7 @@ class LoginSteps(FlowBase):
                 errors["base"] = "verification_incomplete"
             except Exception as e:  # every error becomes a message on the form
                 errors["base"] = login_error(e)
-        elif not self._two_factor_exception.code_sent:
+        elif not two_factor.code_sent:
             # Xiaomi did not send a code (it wanted a captcha first, or refused): the link is the way.
             errors["base"] = "two_factor_code_not_sent"
 
@@ -260,5 +266,5 @@ class LoginSteps(FlowBase):
                 }
             ),
             errors=errors,
-            description_placeholders={"verification_url": self._two_factor_exception.url},
+            description_placeholders={"verification_url": two_factor.url},
         )

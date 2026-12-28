@@ -6,9 +6,10 @@ import pytest
 from homeassistant.core import HomeAssistant
 from homeassistant.setup import async_setup_component
 from PIL import Image
-from pytest_homeassistant.typing import ClientSessionGenerator
 
 from custom_components.robot_vacuum_map.const import DOMAIN
+
+from .harness import ClientSessionGenerator
 
 BRAND = Path(__file__).parent.parent / "custom_components" / DOMAIN / "brand"
 

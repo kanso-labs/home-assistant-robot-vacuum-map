@@ -7,21 +7,10 @@ from collections.abc import Generator
 from unittest.mock import AsyncMock, patch
 
 import pytest
-from homeassistant import config_entries
 from homeassistant.config_entries import ConfigEntryState
-from homeassistant.const import (
-    CONF_DEVICE_ID,
-    CONF_HOST,
-    CONF_MAC,
-    CONF_MODEL,
-    CONF_NAME,
-    CONF_PASSWORD,
-    CONF_TOKEN,
-    CONF_USERNAME,
-)
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
-from pytest_homeassistant.common import MockConfigEntry
+from .harness import MockConfigEntry
 
 from custom_components.robot_vacuum_map.connector.utils.exceptions import (
     CaptchaRequiredException,
@@ -29,52 +18,15 @@ from custom_components.robot_vacuum_map.connector.utils.exceptions import (
     TwoFactorAuthRequiredException,
 )
 from custom_components.robot_vacuum_map.const import (
-    CONF_COLORS,
-    CONF_DRAWABLES,
-    CONF_IMAGE_CONFIG,
-    CONF_ROOM_COLORS,
-    CONF_SERVER,
-    CONF_SIZES,
-    CONF_TEXTS,
     CONF_TWO_FACTOR_CODE,
-    CONF_USED_MAP_API,
-    DOMAIN,
 )
+from .entries import make_entry, reauth_flows
 
 PACKAGE = "custom_components.robot_vacuum_map"
 CAPTCHA_BYTES = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00captcha"
 VERIFY_URL = "https://account.xiaomi.com/fe/service/identity/authStart?sid=xiaomiio&context=ctx123"
 
 
-def make_entry() -> MockConfigEntry:
-    return MockConfigEntry(
-        domain=DOMAIN,
-        source=config_entries.SOURCE_IMPORT,
-        title="Xiaomi Cloud Map Extractor",
-        unique_id="60:1d:9d:3b:87:37",
-        data={
-            CONF_HOST: "192.168.1.14",
-            CONF_TOKEN: "0" * 32,
-            CONF_DEVICE_ID: "428789378",
-            CONF_MODEL: "viomi.vacuum.v8",
-            CONF_MAC: "60:1d:9d:3b:87:37",
-            CONF_NAME: "Viomi V8",
-            CONF_USERNAME: "user@example.com",
-            CONF_PASSWORD: "stored-password",
-            CONF_SERVER: "de",
-            CONF_USED_MAP_API: "VIOMI",
-        },
-        options={
-            CONF_IMAGE_CONFIG: {
-                "scale": 1, "rotate": 0, "trim_left": 0, "trim_right": 0, "trim_top": 0, "trim_bottom": 0,
-            },
-            CONF_COLORS: {},
-            CONF_ROOM_COLORS: {},
-            CONF_DRAWABLES: [],
-            CONF_SIZES: {},
-            CONF_TEXTS: [],
-        },
-    )
 
 
 @pytest.fixture
@@ -96,9 +48,6 @@ async def setup_failing_entry(hass: HomeAssistant, error: Exception, get_data: A
     return entry
 
 
-def reauth_flows(hass: HomeAssistant) -> list[dict]:
-    return [f for f in hass.config_entries.flow.async_progress_by_handler(DOMAIN)
-            if f["context"]["source"] == config_entries.SOURCE_REAUTH]
 
 
 async def test_network_failure_does_not_ask_user_to_reauthenticate(
@@ -136,7 +85,7 @@ async def test_reauth_after_captcha_offers_login_with_saved_credentials(
     assert result["type"] is FlowResultType.MENU
     assert result["menu_options"][0] == "auth_saved_credentials"
 
-    with patch(f"{PACKAGE}.flow.login.XiaomiCloudConnector", autospec=True) as connector_cls:
+    with patch(f"{PACKAGE}.flow.login.XiaomiCloudClient", autospec=True) as connector_cls:
         connector_cls.return_value.login_with_credentials = AsyncMock(
             side_effect=CaptchaRequiredException("https://account.xiaomi.com/pass/getCode", CAPTCHA_BYTES)
         )
@@ -169,7 +118,7 @@ async def test_two_factor_step_shows_the_link_and_can_retry_after_browser_verifi
 ) -> None:
     entry = make_entry()
     entry.add_to_hass(hass)
-    with patch(f"{PACKAGE}.flow.login.XiaomiCloudConnector", autospec=True) as connector_cls:
+    with patch(f"{PACKAGE}.flow.login.XiaomiCloudClient", autospec=True) as connector_cls:
         connector = connector_cls.return_value
         connector.login_with_credentials = AsyncMock(
             side_effect=[

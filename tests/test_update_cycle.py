@@ -10,340 +10,99 @@ vacuum causes (upstream #764, #719).
 
 from __future__ import annotations
 
+import contextlib
 import datetime
 import json
 import logging
+import re
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass
-from unittest.mock import AsyncMock, patch
 
 import pytest
 from freezegun.api import FrozenDateTimeFactory
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.const import EVENT_STATE_CHANGED
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, State
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import issue_registry as ir
+from homeassistant.helpers.json import json_dumps
+from homeassistant.helpers.update_coordinator import UpdateFailed
 from homeassistant.setup import async_setup_component
-from pytest_homeassistant.common import (
-    MockConfigEntry,
+from homeassistant.util import dt as dt_util
+from .harness import (
     async_capture_events,
     async_fire_time_changed,
+    mock_restore_cache,
+    mock_restore_cache_with_extra_data,
 )
-from pytest_homeassistant.components.diagnostics import get_diagnostics_for_config_entry
-from pytest_homeassistant.typing import ClientSessionGenerator
+from .harness import ClientSessionGenerator, get_diagnostics_for_config_entry
 
-from custom_components.robot_vacuum_map.config_flow import XiaomiCloudMapExtractorFlowHandler
-from custom_components.robot_vacuum_map.connector.vacuums.base.vacuum_base import (
-    BaseXiaomiCloudVacuum,
-)
 from custom_components.robot_vacuum_map.connector import (
     FAILURE_BACKOFF,
     FAILURE_BACKOFF_AFTER,
     UNCHANGED_MAP_DOWNLOADS,
 )
-from custom_components.robot_vacuum_map.connector.utils.backoff import Backoff
-from custom_components.robot_vacuum_map.connector.vacuums.vacuum_roborock import (
-    RoborockCloudVacuum,
+from custom_components.robot_vacuum_map.connector.update_policy import (
+    NOT_UPLOADED_RETRY,
+    NOT_UPLOADED_STUCK_AFTER,
 )
-from custom_components.robot_vacuum_map.connector.vacuums.vacuum_roidmi import RoidmiCloudVacuum
-from custom_components.robot_vacuum_map.connector.vacuums.vacuum_viomi import ViomiCloudVacuum
+from custom_components.robot_vacuum_map.connector.vacuums.base.vacuum_base import NOT_UPLOADED_REASK
 from custom_components.robot_vacuum_map.const import (
-    CONF_SERVER,
     CONF_USED_MAP_API,
     DEFAULT_UPDATE_INTERVAL,
     DOMAIN,
 )
-from custom_components.robot_vacuum_map.issues import FAILURE_THRESHOLD, LAN_UNREACHABLE_UPDATES
-
-from .conftest import TRANSLATIONS
-from .const import ENTRY_DATA, HOST, MAC, TOKEN
-from .fake_miio import FakeLanVacuum, lan_vacuum
-from .dreame_map import MD1808_IV, UNKNOWN_IV_ENCRYPTED_MAP, build_frame, encrypted_map, object_name_history, plain_map
-from .fake_xiaomi import (
-    API, USER_ID, FakeResponse, FakeXiaomiCloud, bad_gateway, connection_timeout, rc4_request_value,
+from custom_components.robot_vacuum_map.issues import (
+    FAILURE_THRESHOLD,
+    LAN_UNREACHABLE_UPDATES,
+    NOT_UPLOADED_REPAIR_AFTER,
 )
-from .ijai_map import DEVICE_ID, WIFI_SN, build_map, encrypt_map, map_key
-from .log_secrets import MAP_URL_QUERY, assert_no_secrets, leaked
-from .test_session_lifecycle import stored_session
-from .test_vacuum_xiaomi import MAP_JSON, app_key, encrypt_xiaomi_map
 
-MAP_URL = "https://maps.example.com/map/0"
-IMAGE = "image.living_room_vacuum_live_map"
+from custom_components.robot_vacuum_map.connector.vacuums.base.lan import OFF_UPDATES
+
+from .const import HOST, MAC
+from .fake_miio import ROBOROCK_MAP_NAME, lan_vacuum
+from .dreame_map import object_name_history
+from .fake_xiaomi import (
+    API, USER_ID, FakeResponse, bad_gateway, connection_timeout, rc4_request_value,
+)
+from .ijai_map import DEVICE_ID
+from .log_secrets import MAP_URL_QUERY, leaked
+from .translations import TRANSLATIONS
+from .vacuum_home import AsyncVacuum, IMAGE, MAP_URL, MD1808, MD1808_MAP_KEY, opaque_map, UNKNOWN_IV, UNSUPPORTED, VacuumHome, Vendor, VENDORS
+from .logs import integration_records
+
 BLOCKING_CALL = "Detected blocking call"
 NO_MAPPING = "Neither the class nor the parameter defines the mapping"
 
-# Vendors whose maps the tests cannot build stand in a map the parser draws itself, one image per
-# map content, so a changed map still looks changed. Xiaomi, Ijai and Dreame maps are built the way
-# the vacuums upload them and go through the real parser.
-PARSER_DRAWN = (ViomiCloudVacuum, RoidmiCloudVacuum, RoborockCloudVacuum)
 
 
-@dataclass(frozen=True)
-class Vendor:
-    model: str
-    api: str
-    # Properties the vacuum reports while docked and while cleaning: MIoT by (siid, piid), miIO by name.
-    docked: dict[tuple[int, int] | str, object]
-    cleaning: dict[tuple[int, int] | str, object]
-    # Builds the map the cloud serves; `version` makes a different map.
-    raw_map: Callable[[int], bytes]
-    # What a map edit in the Xiaomi Home app changes on the vacuum besides the map object (its map
-    # signal); None for vendors without one, whose edits show at the next clean or "Force map update".
-    edit: Callable[[FakeLanVacuum], None] | None = None
-
-    @property
-    def secrets(self) -> dict[str, str]:
-        """The map decryption key, for the vendors that have one: it must not be logged."""
-        if self.api == "XIAOMI":
-            return {"map key": app_key(self.model, DEVICE_ID).hex()}
-        if self.api == "IJAI":
-            return {"map key": map_key(self.model, WIFI_SN, USER_ID, DEVICE_ID, MAC).hex()}
-        return {}
-
-    def __str__(self) -> str:
-        return self.model
 
 
-def _xiaomi_map(model: str) -> Callable[[int], bytes]:
-    def build(version: int) -> bytes:
-        data = json.loads(MAP_JSON)
-        data["version"] = version  # any change to the map JSON changes the upload
-        return encrypt_xiaomi_map(json.dumps(data), model, DEVICE_ID)
-
-    return build
 
 
-def _ijai_map(model: str) -> Callable[[int], bytes]:
-    return lambda version: encrypt_map(model, owner_id=USER_ID, robot_map=build_map(map_id=version + 1))
 
 
-def _dreame_map(version: int) -> bytes:
-    return plain_map(build_frame(map_id=version))
 
 
-def _opaque_map(version: int) -> bytes:
-    return f"map version {version}".encode()
 
 
-OBJ_NAME = {(10, 1): json.dumps({"obj_name": f"{USER_ID}/{DEVICE_ID}/0"})}
-IJAI_SN = {(1, 3): WIFI_SN}
-# The rooms and no-go zones of the service-10 models (2/16 room-information, 2/13 restricted-sweep-areas)
-# and the S20+ (6/10 room-info, 2/11); the app writes a no-go zone to the zones property.
-SERVICE_10_MAP = {(2, 16): json.dumps([{"id": 1, "name": "Kitchen"}]), (2, 13): "[]"}
-B108GL_MAP = {(6, 10): json.dumps([{"id": 1, "name": "Kitchen"}]), (2, 11): "[]"}
-NO_GO_ZONE = json.dumps([[100, 100, 900, 900]])
 
 
-def _write(prop: tuple[int, int], value: object) -> Callable[[FakeLanVacuum], None]:
-    def edit(lan: FakeLanVacuum) -> None:
-        lan.properties[prop] = value
-
-    return edit
 
 
-def _switch_roborock_map(lan: FakeLanVacuum) -> None:
-    lan.roborock_map_status = 7  # map 1
-
-VENDORS = [
-    # Viomi, Roidmi and Dreame report their state only through the cloud (python-miio mappings):
-    # Viomi miIO `run_state` 5 docked, 3 cleaning; Roidmi 2/1 6 charging, 4 sweeping; Dreame 2/1 6
-    # charging, 1 sweeping.
-    Vendor("viomi.vacuum.v8", "VIOMI", {"run_state": 5}, {"run_state": 3}, _opaque_map),
-    Vendor("roidmi.vacuum.v60", "ROIDMI", {(2, 1): 6}, {(2, 1): 4}, _opaque_map),
-    Vendor("dreame.vacuum.p2008", "DREAME", {(2, 1): 6}, {(2, 1): 1}, _dreame_map),
-    # A model with no known state property: the map tells whether it moves.
-    Vendor("viomi.vacuum.x1", "VIOMI", {}, {}, _opaque_map),
-    # Roborock reports its state through miIO `get_status`, set on FakeLanVacuum.
-    Vendor("roborock.vacuum.s5", "ROBOROCK", {}, {}, _opaque_map, edit=_switch_roborock_map),
-    Vendor("ijai.vacuum.v3", "IJAI", {**IJAI_SN, (2, 1): 2}, {**IJAI_SN, (2, 1): 5}, _ijai_map("ijai.vacuum.v3")),
-    # Statuses where miot_spec.json has them: on the S40 and the H50, 2/1 is the firmware version and the
-    # status is 2/2 (upstream #764); on the S20+ it is 2/1, where 4 is "Sweeping" (upstream PR #781).
-    Vendor(
-        "xiaomi.vacuum.ov81gl", "XIAOMI", {**OBJ_NAME, **SERVICE_10_MAP, (2, 1): "4.3.3_0016", (2, 2): 2},
-        {**OBJ_NAME, **SERVICE_10_MAP, (2, 1): "4.3.3_0016", (2, 2): 4}, _xiaomi_map("xiaomi.vacuum.ov81gl"),
-        edit=_write((2, 13), NO_GO_ZONE),
-    ),
-    Vendor(
-        "xiaomi.vacuum.ov43gb", "XIAOMI", {**OBJ_NAME, **SERVICE_10_MAP, (2, 1): "4.3.3_0016", (2, 2): 9},
-        {**OBJ_NAME, **SERVICE_10_MAP, (2, 1): "4.3.3_0016", (2, 2): 16}, _xiaomi_map("xiaomi.vacuum.ov43gb"),
-        edit=_write((2, 16), json.dumps([{"id": 1, "name": "Kitchen"}, {"id": 2, "name": "Hall"}])),
-    ),
-    Vendor(
-        "xiaomi.vacuum.b108gl", "XIAOMI", {(7, 1): OBJ_NAME[(10, 1)], **B108GL_MAP, (2, 1): 2},
-        {(7, 1): OBJ_NAME[(10, 1)], **B108GL_MAP, (2, 1): 4}, _xiaomi_map("xiaomi.vacuum.b108gl"),
-        edit=_write((2, 11), NO_GO_ZONE),
-    ),
-]
-UNSUPPORTED = Vendor("unknown.vacuum.x1", "UNSUPPORTED", {}, {}, _opaque_map)
-# Upstream #450: a Dreame model whose cloud map is encrypted with an IV in no table.
-UNKNOWN_IV = Vendor("dreame.vacuum.made-up", "DREAME", {}, {}, lambda _version: UNKNOWN_IV_ENCRYPTED_MAP.read_bytes())
-MD1808_MAP_KEY = "made-up-md1808-map-key"
-# Upstream #450, #757, #772: the md1808 map, encrypted with its plugin's IV and the key of its saved map.
-MD1808 = Vendor(
-    "dreame.vacuum.md1808", "DREAME", {}, {},
-    lambda version: encrypted_map(build_frame(map_id=version), MD1808_MAP_KEY, MD1808_IV),
-)
 
 
-class VacuumHome:
-    """The Xiaomi cloud and the vacuum on the LAN for one config entry."""
-
-    def __init__(self, vendor: Vendor) -> None:
-        self.vendor = vendor
-        self.map_version = 0
-        self.lan = FakeLanVacuum(vendor.model, properties=dict(vendor.docked))
-        self.cloud = FakeXiaomiCloud()
-        self.cloud.valid_service_tokens.add("stored-service-token")
-        self.cloud.encrypted_api(
-            "/v2/homeroom/gethome", {"result": {"homelist": [{"id": "1", "uid": int(USER_ID)}]}}
-        )
-        self.cloud.encrypted_api(
-            "/v2/home/home_device_list",
-            {
-                "result": {
-                    "device_info": [
-                        {
-                            "did": DEVICE_ID,
-                            "name": "Living room vacuum",
-                            "model": vendor.model,
-                            "token": TOKEN,
-                            "localip": "192.168.1.50",
-                            "mac": MAC.upper(),
-                        }
-                    ]
-                }
-            },
-        )
-        url = {"result": {"url": f"{MAP_URL}?{MAP_URL_QUERY}"}}
-        for endpoint in ("/v2/home/get_interim_file_url", "/v2/home/get_interim_file_url_pro"):
-            self.cloud.encrypted_api(endpoint, url)
-        # Roborock: a URL only for an object the vacuum uploaded, not for the "retry" it answers on the LAN
-        # (or the integration falls back to when the LAN does not answer).
-        self.cloud.encrypted_rpc(
-            "/home/getmapfileurl", lambda data: url if data.get("obj_name") != "retry" else {"result": {}}
-        )
-        self.cloud.encrypted_rpc(f"/v2/home/rpc/{DEVICE_ID}", self.lan.cloud_rpc)
-        self.cloud.on("GET", MAP_URL, lambda _request: FakeResponse(body=vendor.raw_map(self.map_version)))
-
-    @property
-    def downloads(self) -> int:
-        return len(self.cloud.calls(MAP_URL))
-
-    def start_cleaning(self) -> None:
-        self.lan.properties = dict(self.vendor.cleaning)
-        self.lan.roborock_state = 5
-
-    def dock(self) -> None:
-        self.lan.properties = dict(self.vendor.docked)
-        self.lan.roborock_state = 8
-
-    def edit_map(self) -> None:
-        """A map edited in the Xiaomi Home app while the vacuum stays where it is."""
-        self.map_version += 1
-        if self.vendor.edit is not None:
-            self.vendor.edit(self.lan)
 
 
-def _draw_map(self: BaseXiaomiCloudVacuum, raw_map: bytes):
-    return self.map_data_parser.create_empty(raw_map.decode())
 
 
-@pytest.fixture
-def setup_vacuum(
-    hass: HomeAssistant, caplog: pytest.LogCaptureFixture
-) -> Iterator[Callable[[Vendor], "AsyncVacuum"]]:
-    """Every test here runs at DEBUG and ends with a scan: no secret in the log or a failure message."""
-    caplog.set_level(logging.DEBUG)
-    vacuums: list[AsyncVacuum] = []
-
-    def make(vendor: Vendor, drawables: list[str] | None = None) -> AsyncVacuum:
-        vacuum = AsyncVacuum(hass, VacuumHome(vendor), drawables)
-        vacuums.append(vacuum)
-        return vacuum
-
-    homes = _Homes(vacuums)
-
-    with (
-        patch(
-            "custom_components.robot_vacuum_map.async_create_clientsession",
-            side_effect=lambda _hass: homes[-1].cloud.session_creator(),
-        ),
-        patch(
-            "custom_components.robot_vacuum_map.restore_connector_config",
-            AsyncMock(side_effect=lambda *_: stored_session(expires_in=datetime.timedelta(days=20))),
-        ),
-        patch("custom_components.robot_vacuum_map.save_connector_config", AsyncMock()),
-    ):
-        patches = [patch.object(cls, "decode_and_parse", _draw_map) for cls in PARSER_DRAWN]
-        for active in patches:
-            active.start()
-        yield make
-        for active in patches:
-            active.stop()
-    for vacuum in vacuums:
-        assert_no_secrets(caplog, vacuum.home.vendor.secrets, *vacuum.failure_messages)
 
 
-class _Homes:
-    """The cloud of the vacuum set up last, for the patched client session."""
-
-    def __init__(self, vacuums: list["AsyncVacuum"]) -> None:
-        self._vacuums = vacuums
-
-    def __getitem__(self, index: int) -> VacuumHome:
-        return self._vacuums[index].home
 
 
-class AsyncVacuum:
-    def __init__(self, hass: HomeAssistant, home: VacuumHome, drawables: list[str] | None = None) -> None:
-        self.hass = hass
-        self.home = home
-        # What Home Assistant showed for each failed update ("Failed to update", the entity's error).
-        self.failure_messages: list[str] = []
-        flow = XiaomiCloudMapExtractorFlowHandler
-        self.entry = MockConfigEntry(
-            domain=DOMAIN,
-            unique_id=MAC,
-            title="Living room vacuum",
-            data={
-                **ENTRY_DATA,
-                "device_id": DEVICE_ID,
-                "model": home.vendor.model,
-                CONF_USED_MAP_API: home.vendor.api,
-                CONF_SERVER: "de",
-            },
-            options={
-                "image_config": flow._default_image_config(),
-                "colors": flow._default_colors(),
-                "room_colors": {},
-                "drawables": drawables or ["charger", "path"],
-                "sizes": {},
-                "texts": [],
-            },
-        )
 
-    async def setup(self) -> None:
-        self.entry.add_to_hass(self.hass)
-        with lan_vacuum(self.home.lan):
-            assert await self.hass.config_entries.async_setup(self.entry.entry_id)
-            await self.hass.async_block_till_done()
-        assert self.entry.state is ConfigEntryState.LOADED
-
-    async def cycles(self, freezer: FrozenDateTimeFactory, count: int = 1, *, failing: bool | None = False) -> None:
-        """`failing`: whether every update fails (True), succeeds (False), or either (None)."""
-        coordinator = self.entry.runtime_data.coordinator
-        with lan_vacuum(self.home.lan):
-            for _ in range(count):
-                freezer.tick(DEFAULT_UPDATE_INTERVAL)
-                await coordinator.async_refresh()
-                await self.hass.async_block_till_done()
-                if coordinator.last_exception is not None:
-                    self.failure_messages.append(str(coordinator.last_exception))
-                if failing is not None:
-                    assert coordinator.last_update_success is not failing, coordinator.last_exception
 
 
 def _ids(vendors: list[Vendor]) -> list[str]:
@@ -367,12 +126,19 @@ async def test_update_cycle_never_blocks_the_event_loop(
     vacuum.home.map_version += 1
     await vacuum.cycles(freezer, 2)
     with lan_vacuum(vacuum.home.lan):
-        await vacuum.entry.runtime_data.coordinator.force_update_data()
+        if vendor is UNSUPPORTED:
+            with pytest.raises(HomeAssistantError, match="Repairs"):  # says so at once
+                await vacuum.entry.runtime_data.coordinator.force_update_data()
+        else:
+            await vacuum.entry.runtime_data.coordinator.force_update_data()
         await hass.async_block_till_done()
 
     assert BLOCKING_CALL not in caplog.text
     assert vacuum.home.lan.calls_on_event_loop == []
-    assert vacuum.home.downloads >= 2
+    if vendor is UNSUPPORTED:
+        assert vacuum.home.cloud.requests == [], "no release reads it: the placeholder needs no cloud"
+    else:
+        assert vacuum.home.downloads >= 2
 
 
 @pytest.mark.parametrize("vendor", [v for v in VENDORS if v.api in ("XIAOMI", "IJAI")], ids=str)
@@ -779,6 +545,76 @@ async def test_md1808_saved_map_is_downloaded_and_drawn(hass: HomeAssistant, set
     assert requested == {f"{USER_ID}/{DEVICE_ID}/1"}
 
 
+# --- times ----------------------------------------------------------------------------------------
+
+# How the map card reads the download times (map-refresh-button.ts `timestampMs`).
+CARD_TIMESTAMP = re.compile(r"^(\d{4})-(\d\d)-(\d\d)[T ](\d\d):(\d\d):(\d\d)(?:\.(\d+))?")
+
+
+@pytest.fixture
+def warsaw() -> Iterator[None]:
+    """A zone whose wall clock is not UTC, so a naive time or a time in the wrong zone shows."""
+    previous = dt_util.get_default_time_zone()
+    dt_util.set_default_time_zone(dt_util.get_time_zone("Europe/Warsaw"))
+    yield
+    dt_util.set_default_time_zone(previous)
+
+
+@pytest.mark.freeze_time("2026-06-01 10:00:00.250+00:00")  # 12:00 in Warsaw
+# The unsupported placeholder sets its times on a path of its own.
+@pytest.mark.parametrize("vendor", [*VENDORS, UNSUPPORTED], ids=str)
+async def test_map_times_carry_their_timezone(
+    hass: HomeAssistant, hass_client: ClientSessionGenerator, setup_vacuum, freezer: FrozenDateTimeFactory,
+    warsaw: None, vendor: Vendor,
+) -> None:
+    """The image state is aware UTC, as Home Assistant's own images are; the download times are aware
+    in Home Assistant's zone, so a template's `strftime` shows the same wall clock as before and a
+    comparison with `now()` works; diagnostics use UTC, as the health record does.
+    """
+    vacuum = setup_vacuum(vendor)
+    await vacuum.setup()
+
+    registry = er.async_get(hass)
+    for registry_entry in er.async_entries_for_config_entry(registry, vacuum.entry.entry_id):
+        if registry_entry.domain == "camera" and registry_entry.disabled_by is not None:
+            registry.async_update_entity(registry_entry.entity_id, disabled_by=None)
+    with lan_vacuum(vacuum.home.lan):
+        assert await hass.config_entries.async_reload(vacuum.entry.entry_id)
+        await hass.async_block_till_done()
+
+    states = {
+        registry_entry.domain: hass.states.get(registry_entry.entity_id)
+        for registry_entry in er.async_entries_for_config_entry(registry, vacuum.entry.entry_id)
+        if registry_entry.domain in {"image", "camera"}
+    }
+    assert states["image"].state == "2026-06-01T10:00:00.250000+00:00"
+    for domain, state in states.items():
+        times = {key: state.attributes[key] for key in ("last_update_timestamp", "last_successful_update_timestamp")}
+        for key, value in times.items():
+            assert value == dt_util.utcnow(), (domain, key)
+            assert value.utcoffset() == datetime.timedelta(hours=2), (domain, key)
+            assert value.strftime("%H:%M") == "12:00", (domain, key)
+            assert value <= dt_util.now(), (domain, key)
+        # What reaches the frontend still matches the card, which compares the two with each other.
+        sent = json.loads(json_dumps(times))
+        assert {key: CARD_TIMESTAMP.match(text) is not None for key, text in sent.items()} == dict.fromkeys(times, True)
+
+    diagnostics = await get_diagnostics_for_config_entry(hass, hass_client, vacuum.entry)
+    shown = {key: value for key, value in json_walk(diagnostics) if key.endswith("update_timestamp")}
+    assert shown
+    assert set(shown.values()) == {"2026-06-01T10:00:00Z"}
+
+
+def json_walk(value: object) -> Iterator[tuple[str, object]]:
+    if isinstance(value, dict):
+        for key, item in value.items():
+            yield key, item
+            yield from json_walk(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from json_walk(item)
+
+
 # --- secrets ---------------------------------------------------------------------------------------
 # Every test in this file ends with the secret scan of `setup_vacuum`; these drive the failure paths,
 # whose messages quote what the cloud or aiohttp said.
@@ -823,14 +659,13 @@ async def test_failed_updates_show_no_secrets(
     vacuum.home.start_cleaning()  # every cycle downloads
     vacuum.home.map_version += 1
 
-    with patch.object(Backoff, "sleep", AsyncMock()):  # Roborock retries the map name off the LAN
-        await vacuum.cycles(freezer, 3, failing=None)
-        with lan_vacuum(vacuum.home.lan):
-            try:
-                await vacuum.entry.runtime_data.coordinator.force_update_data()
-            except HomeAssistantError as err:
-                vacuum.failure_messages.append(str(err))
-            await hass.async_block_till_done()
+    await vacuum.cycles(freezer, 3, failing=None)
+    with lan_vacuum(vacuum.home.lan):
+        try:
+            await vacuum.entry.runtime_data.coordinator.force_update_data()
+        except HomeAssistantError as err:
+            vacuum.failure_messages.append(str(err))
+        await hass.async_block_till_done()
 
     if failure == "cloud API timeout":
         assert vacuum.failure_messages, "the timeout never reached the coordinator"
@@ -876,8 +711,7 @@ async def test_roborock_off_the_lan_is_not_checked_while_docked(
     vacuum.home.lan.reachable = False
     before = vacuum.home.downloads
 
-    with patch.object(Backoff, "sleep", AsyncMock()):
-        await vacuum.cycles(freezer, DOCKED_MINUTES * CYCLES_PER_MINUTE, failing=False)
+    await vacuum.cycles(freezer, DOCKED_MINUTES * CYCLES_PER_MINUTE, failing=False)
 
     assert vacuum.home.downloads == before
 
@@ -918,9 +752,8 @@ async def test_vacuum_off_the_lan_from_setup_raises_the_lan_repair(
     """
     vacuum = setup_vacuum(vendor)
     vacuum.home.lan.reachable = False
-    with patch.object(Backoff, "sleep", AsyncMock()):
-        await vacuum.setup()
-        await vacuum.cycles(freezer, LAN_UNREACHABLE_UPDATES - 1, failing=None)
+    await vacuum.setup()
+    await vacuum.cycles(freezer, LAN_UNREACHABLE_UPDATES - 1, failing=None)
 
     issue = _lan_issue(hass, vacuum.entry.entry_id)
     assert issue is not None and issue.is_fixable
@@ -928,21 +761,49 @@ async def test_vacuum_off_the_lan_from_setup_raises_the_lan_repair(
     assert download_issue is None, "the vacuum not answering on the LAN is the cause to fix"
 
 
+@pytest.mark.parametrize("vendor", LAN_STATUS, ids=str)
+async def test_vacuum_refusing_its_token_raises_the_token_repair(
+    hass: HomeAssistant, setup_vacuum, freezer: FrozenDateTimeFactory, vendor: Vendor
+) -> None:
+    """A vacuum whose token changed (reset, re-paired) refuses every LAN call. Roborock reported it as a
+    refused token, while Ijai and Xiaomi wrapped python-miio's error as a cloud connection failure, so
+    the diagnostics said "cloud_unavailable" and every consumer had to tell the two apart again."""
+    vacuum = setup_vacuum(vendor)
+    await vacuum.setup()
+    vacuum.home.start_cleaning()  # the status is asked at every update
+    vacuum.home.lan.token_refused = True
+
+    await vacuum.cycles(freezer, FAILURE_THRESHOLD, failing=True)
+
+    coordinator = vacuum.entry.runtime_data.coordinator
+    assert coordinator.last_exception.translation_key == "vacuum_token_refused"
+    assert coordinator.connector.health.as_dict()["updates"]["last_outcome"] == "InvalidDeviceTokenException"
+    raised = {
+        issue.translation_key for (domain, _), issue in ir.async_get(hass).issues.items() if domain == DOMAIN
+    }
+    assert raised == {"vacuum_token"}, "the token is the fix: not the LAN, the cloud or the login"
+
+    vacuum.home.lan.token_refused = False
+    await vacuum.cycles(freezer, 1)
+    assert not [i for (domain, _), i in ir.async_get(hass).issues.items() if domain == DOMAIN]
+
+
 @pytest.mark.parametrize("lan_reachable", [True, False], ids=["map not uploaded", "off the LAN"])
 async def test_roborock_without_a_map_name_does_not_ask_the_cloud_for_a_url(
     hass: HomeAssistant, setup_vacuum, freezer: FrozenDateTimeFactory, lan_reachable: bool
 ) -> None:
-    """A Roborock that has no map name answers "retry" (or the integration falls back to it off the
-    LAN). Asking `/home/getmapfileurl` for an object named "retry" was one wasted cloud call per update
-    that could only fail; the update still fails as a download, and off the LAN the LAN repair stays."""
+    """A Roborock that has no map name answers "retry" (off the LAN it gives no name at all). Asking
+    `/home/getmapfileurl` for an object named "retry" was one wasted cloud call per update that could
+    only fail. Off the LAN the LAN repair stays; on it, the vacuum's own "not uploaded" never raises the
+    generic "map download failing" (#135: a healthy S8 said "retry" three times at a clean's start), it
+    gets `map_not_uploaded` after 30 minutes (`test_roborock_without_a_map_that_never_uploads_gets_its_repair`)."""
     vendor = next(v for v in VENDORS if v.api == "ROBOROCK")
     vacuum = setup_vacuum(vendor)
     vacuum.home.lan.roborock_map_name = "retry"
     vacuum.home.lan.reachable = lan_reachable
     updates = LAN_UNREACHABLE_UPDATES if not lan_reachable else FAILURE_THRESHOLD
-    with patch.object(Backoff, "sleep", AsyncMock()):
-        await vacuum.setup()
-        await vacuum.cycles(freezer, updates - 1, failing=None)
+    await vacuum.setup()
+    await vacuum.cycles(freezer, updates - 1, failing=None)
 
     assert vacuum.home.cloud.calls(f"{API}/home/getmapfileurl") == []
     assert vacuum.home.downloads == 0
@@ -950,9 +811,249 @@ async def test_roborock_without_a_map_name_does_not_ask_the_cloud_for_a_url(
     download_issue = issues.async_get_issue(DOMAIN, f"map_download_failing_{vacuum.entry.entry_id}")
     lan_issue = _lan_issue(hass, vacuum.entry.entry_id)
     if lan_reachable:
-        assert download_issue is not None and lan_issue is None
+        assert download_issue is None and lan_issue is None
+        assert vacuum.entry.runtime_data.coordinator.data.map_not_uploaded
     else:
         assert download_issue is None and lan_issue is not None
+
+
+async def test_roborock_map_not_uploaded_yet_is_downloaded_by_a_later_update(
+    hass: HomeAssistant, setup_vacuum, freezer: FrozenDateTimeFactory
+) -> None:
+    """A Roborock still uploading its map answers "retry". Upstream asked up to ten times with backoff
+    inside one update (about 1.5 minutes holding the update lock); #117 asked once per update and left
+    the rest to the failure backoff. It is asked again a few times within a few seconds of the same
+    update (`NOT_UPLOADED_REASK`), then at every update while it moves, so the map shows up as soon as
+    it is uploaded, with no failure backoff."""
+    vendor = next(v for v in VENDORS if v.api == "ROBOROCK")
+    vacuum = setup_vacuum(vendor)
+    vacuum.home.start_cleaning()
+    lan = vacuum.home.lan
+    lan.roborock_map_name = "retry"
+    await vacuum.setup()
+    await vacuum.cycles(freezer, FAILURE_BACKOFF_AFTER + 1, failing=None)
+
+    # Without a map shown it is not asked whether it moves, so its first "retry" answers count as failures;
+    # once the backoff asks and it moves, its answers are a moving vacuum's and every update asks again.
+    asks = await _asking_times(vacuum, freezer, 2 * CYCLES_PER_MINUTE)
+    assert len(asks) >= 2 * CYCLES_PER_MINUTE - FAILURE_BACKOFF_AFTER, "asked at (nearly) every update"
+    assert vacuum.home.downloads == 0
+
+    lan.roborock_map_name = ROBOROCK_MAP_NAME
+    await vacuum.cycles(freezer, 1)
+    assert vacuum.home.downloads == 1
+    assert vacuum.entry.runtime_data.coordinator.data.status.name == "OK"
+
+
+ROBOROCK = next(v for v in VENDORS if v.api == "ROBOROCK")
+
+
+# get_map_v1 requests of one update while a needed map is not uploaded: the ask and its re-asks.
+ASKS_PER_UPDATE = 1 + len(NOT_UPLOADED_REASK)
+
+
+def _map_name_asks(vacuum: AsyncVacuum) -> int:
+    return sum(call.command == "get_map_v1" for call in vacuum.home.lan.calls)
+
+
+async def test_docked_roborock_without_a_new_upload_keeps_its_map(
+    hass: HomeAssistant, setup_vacuum, freezer: FrozenDateTimeFactory
+) -> None:
+    """#135: a docked S8 answered the hourly check with "retry" (it had uploaded nothing since the map
+    shown). That counted as a failed download: retried every minute, three in a row raised "map download
+    failing" and started the failure backoff, while the map shown was the vacuum's current one. An idle
+    vacuum without a new upload keeps its map, says so in the health record, and is asked again at the
+    next hourly check."""
+    vacuum = setup_vacuum(ROBOROCK)
+    await vacuum.setup()
+    await _settle_docked(vacuum, freezer)
+    shown = hass.states.get(IMAGE).state
+    vacuum.home.lan.roborock_map_name = "retry"
+    coordinator = vacuum.entry.runtime_data.coordinator
+    failed_before = coordinator.connector.health.as_dict()["stages"]["map_name"]["counts"]["failed"]
+
+    asked = _map_name_asks(vacuum)
+    await vacuum.cycles(freezer, HOUR_CYCLES + FAILURE_THRESHOLD * CYCLES_PER_MINUTE)
+
+    assert _map_name_asks(vacuum) - asked == 1, "asked at the hourly check only, not every minute"
+    assert _download_issue(hass, vacuum.entry.entry_id) is None
+    assert coordinator.data.status.name == "OK"
+    assert coordinator.connector.retry_after() is None
+    assert hass.states.get(IMAGE).state == shown
+    health = coordinator.connector.health.as_dict()
+    assert health["stages"]["map_name"]["status"] == "degraded"
+    assert health["stages"]["map_name"]["reason"] == "idle_map_not_uploaded"
+    assert health["updates"]["last_outcome"] in ("skipped_idle", "idle_map_not_uploaded")
+    # The reporter's S8: the kept map also counted as a failed map name, the same second logged as both.
+    assert health["stages"]["map_name"]["counts"]["failed"] == failed_before
+    assert health["stages"]["map_name"]["counts"]["degraded"] == 1
+    assert not [e for e in health["recent_events"] if e["stage"] == "map_name" and e["status"] == "failed"]
+
+    # The upload shows up at the next hourly check.
+    vacuum.home.lan.roborock_map_name = ROBOROCK_MAP_NAME
+    vacuum.home.map_version += 1
+    await vacuum.cycles(freezer, HOUR_CYCLES)
+    assert hass.states.get(IMAGE).state != shown
+
+
+async def test_cleaning_start_follows_at_once_after_retry_while_docked(
+    hass: HomeAssistant, setup_vacuum, freezer: FrozenDateTimeFactory
+) -> None:
+    """#135, as reported: docked and answering "retry" at the hourly check, then cleaning. The first
+    update of the clean still got "retry"; the 5-minute failure backoff that had started while docked
+    then held the live map back although the vacuum was cleaning (and 1.2.0-beta.3's 30 s wait after
+    it). A "retry" while moving is asked again at the next update."""
+    vacuum = setup_vacuum(ROBOROCK)
+    await vacuum.setup()
+    await _settle_docked(vacuum, freezer)
+    vacuum.home.lan.roborock_map_name = "retry"
+    await vacuum.cycles(freezer, HOUR_CYCLES + FAILURE_THRESHOLD * CYCLES_PER_MINUTE, failing=None)
+
+    vacuum.home.start_cleaning()
+    await vacuum.cycles(freezer, 1, failing=None)  # still "retry": the vacuum is uploading its map
+    vacuum.home.lan.roborock_map_name = ROBOROCK_MAP_NAME
+    vacuum.home.map_version += 1
+    shown = hass.states.get(IMAGE).state
+    before = vacuum.home.downloads
+    await vacuum.cycles(freezer, 1, failing=None)
+
+    assert vacuum.home.downloads - before == 1
+    assert hass.states.get(IMAGE).state != shown
+
+
+@pytest.mark.parametrize("upload_seconds", [1.5, 5.0], ids=["upload done within the update", "upload slower"])
+async def test_cleaning_roborock_that_answers_retry_shows_its_live_map(
+    hass: HomeAssistant, setup_vacuum, freezer: FrozenDateTimeFactory, upload_seconds: float
+) -> None:
+    """#135, the reporter's healthy S8 on 1.2.0-beta.3: "retry" means the upload is under way, ask again
+    shortly. A cleaning Roborock's map keeps changing, so an ask 30 s to 5 minutes later started a new
+    upload and got "retry" again: 18 times in a row for a whole night clean, the 1- and 5-minute failure
+    backoff, no live map, and a false "has stopped uploading its map" repair. A needed map is asked
+    again within a few seconds in the same update, and at the next regular update after that, so the
+    live map follows the clean with no backoff and no repair."""
+    vacuum = setup_vacuum(ROBOROCK)
+    await vacuum.setup()
+    await _settle_docked(vacuum, freezer)
+    lan = vacuum.home.lan
+    lan.roborock_upload_seconds = upload_seconds
+    vacuum.home.start_cleaning()
+    connector = vacuum.entry.runtime_data.coordinator.connector
+    skipped_before = connector.health.as_dict()["updates"]["skipped_failure_backoff"]
+    before = vacuum.home.downloads
+
+    await vacuum.cycles(freezer, 1 if upload_seconds < 3 else 2, failing=None)
+    assert vacuum.home.downloads - before == 1, "the live map within one regular update interval"
+
+    clean = int(NOT_UPLOADED_REPAIR_AFTER / DEFAULT_UPDATE_INTERVAL) + NOT_UPLOADED_CYCLES
+    downloaded = vacuum.home.downloads
+    for _ in range(clean):
+        vacuum.home.map_version += 1
+        await vacuum.cycles(freezer, 1, failing=None)
+    # Every update while cleaning shows the live map, or the next one does when an upload is slower
+    # than the re-asks; never a wait of 30 s or more.
+    assert vacuum.home.downloads - downloaded >= clean // 2
+    health = connector.health.as_dict()
+    assert health["updates"]["skipped_failure_backoff"] == skipped_before
+    assert _not_uploaded_issue(hass, vacuum.entry.entry_id) is None
+    assert _download_issue(hass, vacuum.entry.entry_id) is None
+    assert vacuum.entry.runtime_data.coordinator.data.status.name == "OK"
+    requests = health["map_name_requests"]
+    assert requests["last_1h"]["not_uploaded"] >= 1
+    assert sum(requests["last_24h"].values()) == _map_name_asks(vacuum), "one count per get_map_v1 request"
+
+
+async def test_re_asks_stop_as_soon_as_the_map_is_named(
+    hass: HomeAssistant, setup_vacuum, freezer: FrozenDateTimeFactory, map_name_reask_waits: list[float]
+) -> None:
+    """The quick re-asks answer as soon as the data allows: no wait after the vacuum names its map, and
+    none at all for a docked vacuum that keeps its shown map (a healthy S8's hourly "retry")."""
+    vacuum = setup_vacuum(ROBOROCK)
+    await vacuum.setup()
+    await _settle_docked(vacuum, freezer)
+    vacuum.home.lan.roborock_upload_seconds = 1.5
+    vacuum.home.lan.roborock_upload_started = None
+    map_name_reask_waits.clear()
+    vacuum.home.start_cleaning()
+    asked = _map_name_asks(vacuum)
+
+    await vacuum.cycles(freezer, 1)
+
+    assert map_name_reask_waits == list(NOT_UPLOADED_REASK[:2])  # named after 1.5 s
+    assert _map_name_asks(vacuum) - asked == 3
+
+    vacuum.home.dock()
+    vacuum.home.lan.roborock_upload_seconds = None
+    await vacuum.cycles(freezer, OFF_UPDATES + 1)  # the idle debounce settles
+    vacuum.home.lan.roborock_map_name = "retry"
+    map_name_reask_waits.clear()
+    asked = _map_name_asks(vacuum)
+    await vacuum.cycles(freezer, HOUR_CYCLES + CYCLES_PER_MINUTE, failing=None)
+    assert map_name_reask_waits == []
+    assert _map_name_asks(vacuum) - asked == 1, "the hourly check, asked once"
+
+
+async def test_roborock_whose_upload_is_stuck_while_cleaning_gets_its_repair(
+    hass: HomeAssistant, setup_vacuum, freezer: FrozenDateTimeFactory
+) -> None:
+    """#135, the S6 MaxV's second clean: "retry" from the first update while cleaning, for good. It is
+    asked at every update (each with its quick re-asks) until the run has lasted NOT_UPLOADED_STUCK_AFTER,
+    then every NOT_UPLOADED_RETRY: never more often, never the 5-minute failure backoff. Its repair comes
+    after 30 minutes of these answers, never the generic one, and once docked it neither polls nor loses
+    the repair."""
+    vacuum = setup_vacuum(ROBOROCK)
+    await vacuum.setup()
+    await _settle_docked(vacuum, freezer)
+    lan = vacuum.home.lan
+    vacuum.home.start_cleaning()
+    lan.roborock_map_name = "retry"
+
+    asks = await _asking_times(vacuum, freezer, BACKOFF_SPAN)
+    _assert_not_uploaded_spacing(asks)
+    assert _download_issue(hass, vacuum.entry.entry_id) is None
+    assert _not_uploaded_issue(hass, vacuum.entry.entry_id) is None, "not before 30 minutes"
+    while dt_util.utcnow() - asks[0] < NOT_UPLOADED_REPAIR_AFTER + NOT_UPLOADED_RETRY + DEFAULT_UPDATE_INTERVAL:
+        await vacuum.cycles(freezer, 1, failing=None)
+    assert _not_uploaded_issue(hass, vacuum.entry.entry_id) is not None
+    assert _download_issue(hass, vacuum.entry.entry_id) is None
+
+    vacuum.home.dock()
+    asks = []
+    for cycle in range(HOUR_CYCLES - 2 * CYCLES_PER_MINUTE):
+        asked = _map_name_asks(vacuum)
+        await vacuum.cycles(freezer, 1, failing=None)
+        if _map_name_asks(vacuum) > asked:
+            asks.append(cycle)
+    # Docked, the shown map is kept until the hourly check: never a try every 10 s.
+    assert len(asks) <= OFF_UPDATES + 1, asks
+    connector = vacuum.entry.runtime_data.coordinator.connector
+    assert connector.health.as_dict()["stages"]["map_name"]["reason"] == "idle_map_not_uploaded"
+    assert _not_uploaded_issue(hass, vacuum.entry.entry_id) is not None, "the answers while cleaning were real"
+
+
+@pytest.mark.parametrize("vendor", REPORTS_STATE, ids=str)
+async def test_cleaning_start_ends_a_backoff_that_began_while_docked(
+    hass: HomeAssistant, setup_vacuum, freezer: FrozenDateTimeFactory, vendor: Vendor
+) -> None:
+    """A download that kept failing while docked backs off (up to 5 minutes between tries). The policy
+    checked the backoff before asking the vacuum whether it moves, so a clean that started meanwhile was
+    not followed until the wait ended. It now asks (a status read, no download) and downloads at once."""
+    vacuum = setup_vacuum(vendor)
+    await vacuum.setup()
+    await _settle_docked(vacuum, freezer)
+    vacuum.home.cloud.on("GET", MAP_URL, lambda _request: FakeResponse(status=502, body="Bad Gateway"))
+    await vacuum.cycles(freezer, HOUR_CYCLES + FAILURE_THRESHOLD * CYCLES_PER_MINUTE, failing=None)
+    assert vacuum.entry.runtime_data.coordinator.connector.retry_after() is not None, "backing off"
+
+    vacuum.home.cloud.on("GET", MAP_URL, lambda _r: FakeResponse(body=vendor.raw_map(vacuum.home.map_version + 1)))
+    vacuum.home.start_cleaning()
+    vacuum.home.map_version += 1
+    shown = hass.states.get(IMAGE).state
+    before = vacuum.home.downloads
+    await vacuum.cycles(freezer, 1)
+
+    assert vacuum.home.downloads - before == 1
+    assert hass.states.get(IMAGE).state != shown
+    assert vacuum.entry.runtime_data.coordinator.data.status.name == "OK"
 
 
 async def _force_update_failure(hass: HomeAssistant, vacuum: "AsyncVacuum") -> HomeAssistantError:
@@ -978,9 +1079,8 @@ async def test_force_update_of_a_roborock_without_a_map_name_says_why(
     vacuum = setup_vacuum(vendor)
     vacuum.home.lan.roborock_map_name = "retry"
     vacuum.home.lan.reachable = lan_reachable
-    with patch.object(Backoff, "sleep", AsyncMock()):
-        await vacuum.setup()
-        err = await _force_update_failure(hass, vacuum)
+    await vacuum.setup()
+    err = await _force_update_failure(hass, vacuum)
 
     assert err.translation_domain == DOMAIN
     assert err.translation_key == expected_key
@@ -998,6 +1098,33 @@ async def test_force_update_of_a_dreame_without_a_saved_map_says_why(hass: HomeA
 
     assert err.translation_key == "map_not_uploaded"
     assert vacuum.home.downloads == 0
+
+
+async def test_map_name_the_cloud_does_not_answer_is_counted_as_no_answer(
+    hass: HomeAssistant, setup_vacuum
+) -> None:
+    """The md1808's map name comes from the cloud's object-name history. When Xiaomi Cloud does not answer
+    that request, the update says the cloud could not be reached, not that the vacuum has not uploaded,
+    and Download diagnostics counts the request as unanswered."""
+    vacuum = setup_vacuum(MD1808)
+    vacuum.home.cloud.encrypted_api(
+        "/user/get_user_device_data",
+        object_name_history(("1", MD1808_MAP_KEY), user_id=int(USER_ID), device_id=DEVICE_ID),
+    )
+    await vacuum.setup()
+    connector = vacuum.entry.runtime_data.coordinator.connector
+    named = connector.health.as_dict()["map_name_requests"]["last_1h"]["named"]
+    vacuum.home.cloud.on("POST", f"{API}/user/get_user_device_data", bad_gateway)
+    downloads = vacuum.home.downloads
+
+    err = await _force_update_failure(hass, vacuum)
+
+    assert err.translation_key == "cloud_unavailable"
+    assert vacuum.home.downloads == downloads
+    requests = connector.health.as_dict()["map_name_requests"]
+    assert requests["last_1h"] == {"named": named, "not_uploaded": 0, "not_uploaded_idle": 0, "no_answer": 1}
+    assert requests["not_uploaded_since"] is None
+    assert hass.states.get(IMAGE).state not in ("unavailable", "unknown")
 
 
 async def test_force_update_of_a_failed_download_with_a_map_name_stays_a_download_failure(
@@ -1109,11 +1236,205 @@ async def test_auto_update_switch_shows_its_state(
     assert hass.states.get(switch).state == "off"
 
 
+SWITCH = "switch.living_room_vacuum_update_map"
+
+
+def _enable_switch(hass: HomeAssistant) -> None:
+    """The switch is disabled by default; a user who uses it has enabled it before the restart."""
+    er.async_get(hass).async_get_or_create(
+        "switch", DOMAIN, f"{DEVICE_ID}_switch_auto_update", suggested_object_id="living_room_vacuum_update_map"
+    )
+
+
+async def _moves_without_download(vacuum: "AsyncVacuum", freezer: FrozenDateTimeFactory) -> bool:
+    downloads = vacuum.home.downloads
+    vacuum.home.start_cleaning()
+    vacuum.home.map_version += 1
+    await vacuum.cycles(freezer, 3)
+    return vacuum.home.downloads == downloads
+
+
+async def test_auto_update_switch_off_survives_reload(
+    hass: HomeAssistant, setup_vacuum, freezer: FrozenDateTimeFactory
+) -> None:
+    """A reload (options change, repair, reauth) turned map updates back on without telling the user."""
+    _enable_switch(hass)
+    vacuum = setup_vacuum(VENDORS[0])
+    await vacuum.setup()
+    with lan_vacuum(vacuum.home.lan):
+        await hass.services.async_call("switch", "turn_off", {"entity_id": SWITCH}, blocking=True)
+        await hass.config_entries.async_reload(vacuum.entry.entry_id)
+        await hass.async_block_till_done()
+
+    assert hass.states.get(SWITCH).state == "off"
+    assert vacuum.entry.runtime_data.coordinator.is_auto_updating() is False
+    assert await _moves_without_download(vacuum, freezer)
+
+
+async def test_auto_update_switch_off_survives_reload_during_an_outage(
+    hass: HomeAssistant, setup_vacuum, freezer: FrozenDateTimeFactory
+) -> None:
+    """The switch is unavailable while updates fail; a reload or restart then must not lose the "off"."""
+    _enable_switch(hass)
+    vacuum = setup_vacuum(VENDORS[0])
+    await vacuum.setup()
+    with lan_vacuum(vacuum.home.lan):
+        await hass.services.async_call("switch", "turn_off", {"entity_id": SWITCH}, blocking=True)
+        vacuum.entry.runtime_data.coordinator.async_set_update_error(UpdateFailed("cloud outage"))
+        assert hass.states.get(SWITCH).state == "unavailable"
+        await hass.config_entries.async_reload(vacuum.entry.entry_id)
+        await hass.async_block_till_done()
+
+    assert hass.states.get(SWITCH).state == "off"
+    assert await _moves_without_download(vacuum, freezer)
+
+
+@pytest.mark.parametrize(
+    ("state", "extra", "off"),
+    [
+        ("off", {"auto_update": False}, True),
+        ("unavailable", {"auto_update": False}, True),  # stopped during an outage
+        ("on", {"auto_update": True}, False),
+        ("off", None, True),  # no extra data: the last state, when it is on or off
+        ("on", None, False),
+        ("unavailable", None, False),
+        ("unknown", None, False),
+        ("unavailable", {"auto_update": "off"}, False),  # anything but a bool is unreadable
+        ("off", {"auto_update": "off"}, True),  # then the last state decides
+        ("unavailable", {}, False),
+    ],
+)
+async def test_auto_update_switch_restores_after_restart(
+    hass: HomeAssistant, setup_vacuum, freezer: FrozenDateTimeFactory, state: str, extra: dict | None, off: bool
+) -> None:
+    """Only a switch the user left off stays off; anything unreadable updates the map as before."""
+    _enable_switch(hass)
+    if extra is None:
+        mock_restore_cache(hass, [State(SWITCH, state)])
+    else:
+        mock_restore_cache_with_extra_data(hass, [(State(SWITCH, state), extra)])
+    vacuum = setup_vacuum(VENDORS[0])
+    await vacuum.setup()
+
+    assert hass.states.get(SWITCH).state == ("off" if off else "on")
+    # The map is still downloaded once at start, so the card shows it while updates are off.
+    assert vacuum.home.downloads == 1
+    assert vacuum.entry.runtime_data.coordinator.is_auto_updating() is not off
+    assert await _moves_without_download(vacuum, freezer) is off
+    if off:
+        assert vacuum.entry.runtime_data.coordinator.connector.health.as_dict()["updates"]["last_outcome"] == "skipped_auto_update_off"
+
+
+async def test_force_map_update_downloads_while_restored_off(
+    hass: HomeAssistant, setup_vacuum, freezer: FrozenDateTimeFactory
+) -> None:
+    _enable_switch(hass)
+    mock_restore_cache(hass, [State(SWITCH, "off")])
+    vacuum = setup_vacuum(VENDORS[0])
+    await vacuum.setup()
+    downloads = vacuum.home.downloads
+    vacuum.home.map_version += 1
+
+    with lan_vacuum(vacuum.home.lan):
+        await vacuum.entry.runtime_data.coordinator.force_update_data()
+        await hass.async_block_till_done()
+
+    assert vacuum.home.downloads == downloads + 1
+    assert hass.states.get(SWITCH).state == "off"
+
+
+async def test_update_map_off_asks_a_vacuum_without_a_map_once_per_start(
+    hass: HomeAssistant, setup_vacuum, freezer: FrozenDateTimeFactory
+) -> None:
+    """#135: after a restart with "Update map" off, a Roborock without an uploaded map was asked for it
+    6 times in 7 minutes (`skipped_auto_update_off` stayed 0), and every 5 minutes for good. It is asked
+    once at start; then only "Force map update" asks, and switching updates back on resumes them."""
+    _enable_switch(hass)
+    mock_restore_cache(hass, [State(SWITCH, "off")])
+    vacuum = setup_vacuum(ROBOROCK)
+    vacuum.home.lan.roborock_map_name = "retry"
+    await vacuum.setup()
+    assert _map_name_asks(vacuum) == ASKS_PER_UPDATE  # no map: asked again within the update
+
+    await vacuum.cycles(freezer, BACKOFF_SPAN, failing=None)
+
+    assert _map_name_asks(vacuum) == ASKS_PER_UPDATE
+    connector = vacuum.entry.runtime_data.coordinator.connector
+    assert connector.health.as_dict()["updates"]["skipped_auto_update_off"] >= BACKOFF_SPAN - 1
+    with lan_vacuum(vacuum.home.lan), contextlib.suppress(HomeAssistantError):
+        await vacuum.entry.runtime_data.coordinator.force_update_data()
+    assert _map_name_asks(vacuum) == 2 * ASKS_PER_UPDATE
+    await vacuum.cycles(freezer, CYCLES_PER_MINUTE, failing=None)
+    assert _map_name_asks(vacuum) == 2 * ASKS_PER_UPDATE
+
+    with lan_vacuum(vacuum.home.lan):
+        await hass.services.async_call("switch", "turn_on", {"entity_id": SWITCH}, blocking=True)
+    vacuum.home.lan.roborock_map_name = ROBOROCK_MAP_NAME
+    await vacuum.cycles(freezer, CYCLES_PER_MINUTE, failing=None)
+    assert vacuum.home.downloads >= 1
+    assert vacuum.entry.runtime_data.coordinator.data.status.name == "OK"
+
+
+async def test_moving_roborock_whose_upload_looks_stuck_is_asked_every_30_seconds(
+    hass: HomeAssistant, setup_vacuum, freezer: FrozenDateTimeFactory
+) -> None:
+    """A cleaning Roborock answering "retry" is asked at every update; once that has gone on for
+    NOT_UPLOADED_STUCK_AFTER its upload looks stuck and it is asked every NOT_UPLOADED_RETRY, fewer
+    requests while it lasts. Once it names its map, the live map is back at every update."""
+    vacuum = setup_vacuum(ROBOROCK)
+    await vacuum.setup()
+    await _settle_docked(vacuum, freezer)
+    vacuum.home.start_cleaning()
+    vacuum.home.lan.roborock_map_name = "retry"
+
+    wait = int(NOT_UPLOADED_RETRY / DEFAULT_UPDATE_INTERVAL)
+    asks = await _asking_times(vacuum, freezer, int(NOT_UPLOADED_STUCK_AFTER / DEFAULT_UPDATE_INTERVAL) + 4 * wait)
+    _assert_not_uploaded_spacing(asks)
+    assert asks[-1] - asks[0] >= NOT_UPLOADED_STUCK_AFTER + 2 * NOT_UPLOADED_RETRY, "asked every 30 s once stuck"
+
+    vacuum.home.lan.roborock_map_name = ROBOROCK_MAP_NAME
+    await vacuum.cycles(freezer, wait, failing=None)
+    before = vacuum.home.downloads
+    for _ in range(3):
+        vacuum.home.map_version += 1
+        await vacuum.cycles(freezer, 1)
+    assert vacuum.home.downloads - before == 3
+
+
+async def test_disabled_auto_update_switch_keeps_updating(
+    hass: HomeAssistant, setup_vacuum, freezer: FrozenDateTimeFactory
+) -> None:
+    """A switch left disabled (the default) has no say: a stale restored state must not stop updates."""
+    mock_restore_cache(hass, [State(SWITCH, "off")])
+    vacuum = setup_vacuum(VENDORS[0])
+    await vacuum.setup()
+
+    assert hass.states.get(SWITCH) is None
+    assert not await _moves_without_download(vacuum, freezer)
+
+
+async def test_disabling_the_switch_while_off_resumes_updates(
+    hass: HomeAssistant, setup_vacuum, freezer: FrozenDateTimeFactory
+) -> None:
+    """A disabled control means the default: no hidden "off" that nothing in the UI shows."""
+    _enable_switch(hass)
+    vacuum = setup_vacuum(VENDORS[0])
+    await vacuum.setup()
+    with lan_vacuum(vacuum.home.lan):
+        await hass.services.async_call("switch", "turn_off", {"entity_id": SWITCH}, blocking=True)
+        er.async_get(hass).async_update_entity(SWITCH, disabled_by=er.RegistryEntryDisabler.USER)
+        await hass.config_entries.async_reload(vacuum.entry.entry_id)
+        await hass.async_block_till_done()
+
+    assert hass.states.get(SWITCH) is None
+    assert not await _moves_without_download(vacuum, freezer)
+
+
 # --- a stored map format this version doesn't know ------------------------------------------------
 
 # Written by another fork of the original and imported, or left by a newer release after a
 # downgrade. No release has a format by this name.
-UNKNOWN_FORMAT = Vendor("unknown.vacuum.x2", "NO_SUCH_FORMAT", {}, {}, _opaque_map)
+UNKNOWN_FORMAT = Vendor("unknown.vacuum.x2", "NO_SUCH_FORMAT", {}, {}, opaque_map)
 
 
 async def test_unknown_stored_map_format_sets_up_as_unsupported(
@@ -1133,13 +1454,22 @@ async def test_unknown_stored_map_format_sets_up_as_unsupported(
     # Once per Home Assistant run, not on every setup retry or reload.
     assert await hass.config_entries.async_reload(vacuum.entry.entry_id)
     await hass.async_block_till_done()
-    warnings = [r for r in caplog.records if r.levelno >= logging.WARNING and "NO_SUCH_FORMAT" in r.getMessage()]
+    warnings = [r for r in integration_records(caplog, logging.WARNING) if "NO_SUCH_FORMAT" in r.getMessage()]
     assert len(warnings) == 1, [r.getMessage() for r in warnings]
 
 
 # --- one failed download while docked ------------------------------------------------------------
 def _download_issue(hass: HomeAssistant, entry_id: str) -> ir.IssueEntry | None:
     return ir.async_get(hass).async_get_issue(DOMAIN, f"map_download_failing_{entry_id}")
+
+
+def _not_uploaded_issue(hass: HomeAssistant, entry_id: str) -> ir.IssueEntry | None:
+    return ir.async_get(hass).async_get_issue(DOMAIN, f"map_not_uploaded_{entry_id}")
+
+
+# Updates until a vacuum that keeps saying it has not uploaded its map gets its repair: 30 minutes of
+# answers, plus the wait to the first answer past them (5 minutes at most, FAILURE_BACKOFF).
+NOT_UPLOADED_CYCLES = int((NOT_UPLOADED_REPAIR_AFTER + FAILURE_BACKOFF[-1]) / DEFAULT_UPDATE_INTERVAL)
 
 
 @pytest.mark.parametrize("vendor", REPORTS_STATE, ids=str)
@@ -1155,12 +1485,11 @@ async def test_one_failed_download_while_docked_raises_no_repair(
     await _settle_docked(vacuum, freezer)
     vacuum.home.cloud.on("GET", MAP_URL, lambda _request: FakeResponse(status=502, body="Bad Gateway"))
 
-    with patch.object(Backoff, "sleep", AsyncMock()):
-        before = vacuum.home.downloads
-        while vacuum.home.downloads == before:  # until the hourly check tries the map
-            await vacuum.cycles(freezer, 1, failing=None)
-        vacuum.home.cloud.on("GET", MAP_URL, lambda _r: FakeResponse(body=vendor.raw_map(vacuum.home.map_version)))
-        await vacuum.cycles(freezer, FAILURE_THRESHOLD * CYCLES_PER_MINUTE, failing=None)
+    before = vacuum.home.downloads
+    while vacuum.home.downloads == before:  # until the hourly check tries the map
+        await vacuum.cycles(freezer, 1, failing=None)
+    vacuum.home.cloud.on("GET", MAP_URL, lambda _r: FakeResponse(body=vendor.raw_map(vacuum.home.map_version)))
+    await vacuum.cycles(freezer, FAILURE_THRESHOLD * CYCLES_PER_MINUTE, failing=None)
 
     assert _download_issue(hass, vacuum.entry.entry_id) is None
     assert vacuum.entry.runtime_data.coordinator.data.status.name == "OK", "the failed download is retried, not left failed for an hour"
@@ -1177,12 +1506,11 @@ async def test_downloads_that_keep_failing_while_docked_still_raise_the_repair(
     await _settle_docked(vacuum, freezer)
     vacuum.home.cloud.on("GET", MAP_URL, lambda _request: FakeResponse(status=502, body="Bad Gateway"))
 
-    with patch.object(Backoff, "sleep", AsyncMock()):
-        await vacuum.cycles(freezer, HOUR_CYCLES + FAILURE_THRESHOLD * CYCLES_PER_MINUTE, failing=None)
-        assert _download_issue(hass, vacuum.entry.entry_id) is not None
+    await vacuum.cycles(freezer, HOUR_CYCLES + FAILURE_THRESHOLD * CYCLES_PER_MINUTE, failing=None)
+    assert _download_issue(hass, vacuum.entry.entry_id) is not None
 
-        vacuum.home.cloud.on("GET", MAP_URL, lambda _r: FakeResponse(body=vendor.raw_map(vacuum.home.map_version)))
-        await vacuum.cycles(freezer, int(FAILURE_BACKOFF[-1] / DEFAULT_UPDATE_INTERVAL), failing=None)
+    vacuum.home.cloud.on("GET", MAP_URL, lambda _r: FakeResponse(body=vendor.raw_map(vacuum.home.map_version)))
+    await vacuum.cycles(freezer, int(FAILURE_BACKOFF[-1] / DEFAULT_UPDATE_INTERVAL), failing=None)
     assert _download_issue(hass, vacuum.entry.entry_id) is None
 
 
@@ -1191,6 +1519,36 @@ async def test_downloads_that_keep_failing_while_docked_still_raise_the_repair(
 # every vendor without a map yet and for a vacuum that cannot report whether it moves: about 8,640 cloud
 # calls and log lines a day. After FAILURE_BACKOFF_AFTER failures it waits 1 minute, then 5 minutes.
 BACKOFF_SPAN = 20 * CYCLES_PER_MINUTE
+
+
+async def _asking_times(vacuum: AsyncVacuum, freezer: FrozenDateTimeFactory, count: int) -> list[datetime.datetime]:
+    """When each of `count` updates that asked the vacuum for its map name ended; each asks
+    ASKS_PER_UPDATE times (the re-asks within an update move the clock on by their waits)."""
+    times = []
+    for _ in range(count):
+        asked = _map_name_asks(vacuum)
+        await vacuum.cycles(freezer, 1, failing=None)
+        if _map_name_asks(vacuum) > asked:
+            assert _map_name_asks(vacuum) - asked == ASKS_PER_UPDATE
+            times.append(dt_util.utcnow())
+    return times
+
+
+def _assert_not_uploaded_spacing(times: list[datetime.datetime]) -> None:
+    """A moving Roborock that keeps answering "retry" is asked at every update until the run has lasted
+    NOT_UPLOADED_STUCK_AFTER, then NOT_UPLOADED_RETRY apart: never the failure backoff."""
+    update = DEFAULT_UPDATE_INTERVAL + datetime.timedelta(seconds=sum(NOT_UPLOADED_REASK))
+    stuck = False
+    for earlier, later in zip(times, times[1:], strict=False):
+        gap = later - earlier
+        if earlier - times[0] < NOT_UPLOADED_STUCK_AFTER - update:
+            assert gap <= update, (earlier - times[0], gap)
+        elif gap <= update:
+            assert not stuck, "never back to every update while it keeps answering \"retry\""
+        else:
+            stuck = True
+            assert NOT_UPLOADED_RETRY <= gap <= NOT_UPLOADED_RETRY + update, (earlier - times[0], gap)
+    assert stuck, "the run lasted long enough to look stuck"
 
 
 def _backoff_attempts(first: int) -> list[int]:
@@ -1214,11 +1572,12 @@ def _loud_lines(caplog: pytest.LogCaptureFixture, level: int) -> list[str]:
 @pytest.mark.parametrize(
     ("vendor", "has_map"),
     [
-        *[(vendor, False) for vendor in [*VENDORS, UNSUPPORTED]],
+        # An unsupported model never downloads, so it never fails (test_unsupported_model.py).
+        *[(vendor, False) for vendor in VENDORS],
         *[(vendor, True) for vendor in VENDORS],
     ],
     ids=[
-        *[f"{vendor} no map yet" for vendor in [*VENDORS, UNSUPPORTED]],
+        *[f"{vendor} no map yet" for vendor in VENDORS],
         *[f"{vendor} map shown" for vendor in VENDORS],
     ],
 )
@@ -1238,12 +1597,11 @@ async def test_failing_download_backs_off_and_logs_once(
     caplog.clear()
 
     attempts = []
-    with patch.object(Backoff, "sleep", AsyncMock()):
-        for cycle in range(1, BACKOFF_SPAN + 1):
-            before = vacuum.home.downloads
-            await vacuum.cycles(freezer, 1, failing=None)
-            if vacuum.home.downloads > before:
-                attempts.append(cycle)
+    for cycle in range(1, BACKOFF_SPAN + 1):
+        before = vacuum.home.downloads
+        await vacuum.cycles(freezer, 1, failing=None)
+        if vacuum.home.downloads > before:
+            attempts.append(cycle)
 
     # Without a map the download at setup was the first failure.
     assert attempts == (_backoff_attempts(1) if has_map else _backoff_attempts(0)[1:])
@@ -1258,10 +1616,7 @@ async def test_failing_download_backs_off_and_logs_once(
 
     caplog.clear()
     vacuum.home.cloud.on("GET", MAP_URL, lambda _r: FakeResponse(body=vendor.raw_map(vacuum.home.map_version + 1)))
-    with patch.object(Backoff, "sleep", AsyncMock()):
-        await vacuum.cycles(freezer, int(FAILURE_BACKOFF[-1] / DEFAULT_UPDATE_INTERVAL), failing=None)
-    if vendor is UNSUPPORTED:
-        return  # no parser: it never shows a map
+    await vacuum.cycles(freezer, int(FAILURE_BACKOFF[-1] / DEFAULT_UPDATE_INTERVAL), failing=None)
     assert vacuum.entry.runtime_data.coordinator.data.status.name == "OK"
     assert _download_issue(hass, vacuum.entry.entry_id) is None
     assert _loud_lines(caplog, logging.WARNING) == []
@@ -1290,14 +1645,21 @@ async def test_force_map_update_ends_the_backoff(
     assert vacuum.entry.runtime_data.coordinator.data.status.name == "OK"
 
 
-async def test_raised_failure_waits_in_home_assistant_scheduler(
+async def test_cloud_outage_backs_off_in_home_assistant_scheduler(
     hass: HomeAssistant, setup_vacuum, freezer: FrozenDateTimeFactory
 ) -> None:
-    """A failure that makes the update fail (the cloud API times out) tells Home Assistant when to try
-    again (`UpdateFailed.retry_after`), so its own scheduler, not the connector, holds the next update.
+    """A cloud API that keeps timing out is asked FAILURE_BACKOFF_AFTER times, then after FAILURE_BACKOFF,
+    on Home Assistant's own timer. With a map shown, no update fails meanwhile: the map stays. (A failure
+    that does fail the update tells the scheduler when to retry, `test_update_failure_tells_home_assistant_when_to_retry`.)
     A vendor read only through the cloud: no LAN call runs in a thread the clock would not wait for."""
     vendor = next(v for v in VENDORS if v.model == "viomi.vacuum.v8")
     vacuum = setup_vacuum(vendor)
+    # The clock starts on a whole second. Home Assistant's coordinator schedules on
+    # `int(loop.time())` plus a random 0.05-0.5 s, and `async_fire_time_changed` fires every timer
+    # due within 0.5 s. In Home Assistant the loop wakes at that fraction, so the update interval
+    # stays exact; this test's whole-second ticks would keep the frozen clock's own fraction
+    # instead, and one at or above the random one plus 0.5 s made every interval 9 s.
+    freezer.move_to(dt_util.utcnow().replace(microsecond=0) + datetime.timedelta(seconds=1))
     await vacuum.setup()
     coordinator = vacuum.entry.runtime_data.coordinator
     vacuum.home.start_cleaning()
@@ -1307,24 +1669,245 @@ async def test_raised_failure_waits_in_home_assistant_scheduler(
         return sum(len(vacuum.home.cloud.calls(f"{API}{endpoint}")) for endpoint in MAP_URL_ENDPOINTS)
 
     attempts: list[int] = []
-    retry_after = []
     with lan_vacuum(vacuum.home.lan):
         for second in range(1, 11 * 60 + 1):  # Home Assistant's own timer, one second at a time
             before = url_calls()
             freezer.tick(datetime.timedelta(seconds=1))
             async_fire_time_changed(hass)
-            await hass.async_block_till_done()
+            # The scheduled update runs as a background task: wait for it, so its download lands in this
+            # second and the next update is scheduled from it, not from a later tick.
+            await hass.async_block_till_done(wait_background_tasks=True)
             if url_calls() > before:
                 attempts.append(second)
-                retry_after.append(coordinator.last_exception.retry_after)
+            assert coordinator.last_update_success, coordinator.last_exception
 
     gaps = [later - earlier for earlier, later in zip(attempts, attempts[1:], strict=False)]
     interval = int(DEFAULT_UPDATE_INTERVAL.total_seconds())
     expected = [interval, interval, int(FAILURE_BACKOFF[0].total_seconds()), int(FAILURE_BACKOFF[-1].total_seconds())]
-    assert len(gaps) == len(expected), attempts
-    for gap, want in zip(gaps, expected, strict=True):
-        assert want <= gap <= want + 1, attempts  # the scheduler's sub-second jitter
-    assert not coordinator.last_update_success
-    assert retry_after[:2] == [None, None]
-    assert retry_after[2] == pytest.approx(FAILURE_BACKOFF[0].total_seconds(), abs=1)
-    assert retry_after[3] == pytest.approx(FAILURE_BACKOFF[-1].total_seconds(), abs=1)
+    assert gaps == expected, attempts
+    assert hass.states.get(IMAGE).attributes.get("entity_picture")
+
+
+# --- a Xiaomi Cloud outage keeps the last map ------------------------------------------------------
+# One 502 or timeout on the cloud API made every entity unavailable although a map was cached; an
+# unavailable image has no `entity_picture`, so the map card drew nothing. A map file the cloud refused
+# kept the map all along: the suite never drove an outage after a map was shown.
+
+CLOUD_OUTAGES = {"502": bad_gateway, "timeout": connection_timeout}
+
+
+def _cloud_api_fails(home: VacuumHome, answer: Callable) -> None:
+    for endpoint in MAP_URL_ENDPOINTS:
+        home.cloud.on("POST", f"{API}{endpoint}", answer)
+
+
+def _cloud_api_answers(home: VacuumHome) -> None:
+    url = {"result": {"url": f"{MAP_URL}?{MAP_URL_QUERY}"}}
+    for endpoint in ("/v2/home/get_interim_file_url", "/v2/home/get_interim_file_url_pro"):
+        home.cloud.encrypted_api(endpoint, url)
+    home.cloud.encrypted_rpc(
+        "/home/getmapfileurl", lambda data: url if data.get("obj_name") != "retry" else {"result": {}}
+    )
+
+
+def _entry_states(hass: HomeAssistant, entry_id: str) -> dict[str, str]:
+    return {
+        entity.entity_id: hass.states.get(entity.entity_id).state
+        for entity in er.async_entries_for_config_entry(er.async_get(hass), entry_id)
+        if hass.states.get(entity.entity_id) is not None
+    }
+
+
+@pytest.mark.parametrize("outage", CLOUD_OUTAGES)
+@pytest.mark.parametrize("vendor", VENDORS, ids=str)
+async def test_cloud_outage_keeps_the_last_map(
+    hass: HomeAssistant, setup_vacuum, freezer: FrozenDateTimeFactory, vendor: Vendor, outage: str
+) -> None:
+    vacuum = setup_vacuum(vendor)
+    await vacuum.setup()
+    vacuum.home.start_cleaning()  # every cycle downloads
+    await vacuum.cycles(freezer, 1)
+    shown = hass.states.get(IMAGE)
+    last_map = vacuum.entry.runtime_data.coordinator.data.last_successful_update_timestamp
+
+    _cloud_api_fails(vacuum.home, CLOUD_OUTAGES[outage])
+    vacuum.home.map_version += 1
+    await vacuum.cycles(freezer, FAILURE_THRESHOLD + 1, failing=False)
+
+    image = hass.states.get(IMAGE)
+    assert image.state == shown.state, "the last map stays on screen"
+    assert image.attributes.get("entity_picture"), "the card draws the image from entity_picture"
+    # What the card's refresh button reads as a failed refresh: the attempt moved, the success did not.
+    assert image.attributes["last_successful_update_timestamp"] == last_map
+    assert image.attributes["last_update_timestamp"] > last_map
+    unavailable = [e for e, s in _entry_states(hass, vacuum.entry.entry_id).items() if s == "unavailable"]
+    assert not unavailable
+    # Xiaomi being down is not the map download failing: the region and token fix would be wrong advice.
+    issues = ir.async_get(hass)
+    assert issues.async_get_issue(DOMAIN, f"map_download_failing_{vacuum.entry.entry_id}") is None
+    with lan_vacuum(vacuum.home.lan), pytest.raises(HomeAssistantError) as err:
+        await vacuum.entry.runtime_data.coordinator.force_update_data()
+    assert err.value.translation_key == "cloud_unavailable"
+
+    _cloud_api_answers(vacuum.home)
+    await vacuum.cycles(freezer, 1)
+    assert hass.states.get(IMAGE).state != shown.state
+
+
+@pytest.mark.parametrize("vendor", REPORTS_STATE, ids=str)
+async def test_cloud_outage_of_a_docked_vacuum_is_retried_within_a_minute(
+    hass: HomeAssistant, setup_vacuum, freezer: FrozenDateTimeFactory, vendor: Vendor
+) -> None:
+    """A docked vacuum's failed download was forgotten: the map status stayed "ok" and the next try
+    waited for the hourly check."""
+    vacuum = setup_vacuum(vendor)
+    await vacuum.setup()
+    await _settle_docked(vacuum, freezer)
+    _cloud_api_fails(vacuum.home, bad_gateway)
+    vacuum.home.map_version += 1  # edited while the cloud was down
+    with lan_vacuum(vacuum.home.lan), contextlib.suppress(HomeAssistantError):
+        await vacuum.entry.runtime_data.coordinator.force_update_data()
+
+    _cloud_api_answers(vacuum.home)
+    shown = hass.states.get(IMAGE).state
+    before = vacuum.home.downloads
+    await vacuum.cycles(freezer, CYCLES_PER_MINUTE + 1)
+
+    assert vacuum.home.downloads - before == 1
+    assert hass.states.get(IMAGE).state != shown
+
+
+async def test_roborock_off_the_lan_is_not_recorded_as_not_uploaded(
+    hass: HomeAssistant, setup_vacuum, freezer: FrozenDateTimeFactory
+) -> None:
+    """#135 council: a Roborock that did not answer on the LAN gave "retry" in its place, and the base
+    class then overwrote its `lan_unreachable` record with `map_not_uploaded`: a report read "the
+    vacuum has not uploaded" when it was unreachable. It is no answer, and counted as one."""
+    vacuum = setup_vacuum(ROBOROCK)
+    vacuum.home.lan.reachable = False
+    await vacuum.setup()
+    await vacuum.cycles(freezer, 2, failing=None)
+
+    health = vacuum.entry.runtime_data.coordinator.connector.health.as_dict()
+    assert health["stages"]["map_name"]["reason"] == "lan_unreachable"
+    assert "map_not_uploaded" not in {e["reason"] for e in health["recent_events"]}
+    requests = health["map_name_requests"]
+    assert requests["last_1h"]["not_uploaded"] == 0 and requests["last_1h"]["no_answer"] >= 1
+    assert requests["not_uploaded_since"] is None
+
+
+async def test_stuck_roborock_health_shows_the_not_uploaded_run(
+    hass: HomeAssistant, setup_vacuum, freezer: FrozenDateTimeFactory
+) -> None:
+    """#135: what tells a cloud upload quota from a firmware lock: how often the vacuum was asked, and
+    since when it says it has not uploaded. Idle kept-map answers of a healthy docked vacuum are
+    counted apart and never look like a stuck upload."""
+    vacuum = setup_vacuum(ROBOROCK)
+    await vacuum.setup()
+    await _settle_docked(vacuum, freezer)
+    connector = vacuum.entry.runtime_data.coordinator.connector
+    vacuum.home.lan.roborock_map_name = "retry"
+    await vacuum.cycles(freezer, HOUR_CYCLES, failing=None)  # docked: one hourly check, map kept
+
+    requests = connector.health.as_dict()["map_name_requests"]
+    assert requests["last_1h"]["not_uploaded_idle"] == 1
+    assert (requests["not_uploaded_since"], requests["not_uploaded_in_a_row"]) == (None, 0)
+
+    vacuum.home.start_cleaning()
+    started = dt_util.utcnow()
+    await vacuum.cycles(freezer, 2, failing=None)
+
+    # Every get_map_v1 request counts, the quick re-asks within an update too.
+    requests = connector.health.as_dict()["map_name_requests"]
+    assert requests["not_uploaded_in_a_row"] == 2 * ASKS_PER_UPDATE
+    since = dt_util.parse_datetime(requests["not_uploaded_since"])
+    assert since is not None and abs((since - started).total_seconds()) <= DEFAULT_UPDATE_INTERVAL.total_seconds()
+    assert requests["last_1h"]["not_uploaded"] == 2 * ASKS_PER_UPDATE
+    assert requests["last_named_at"] is not None
+
+
+async def test_roborock_without_a_map_that_never_uploads_gets_its_repair(
+    hass: HomeAssistant, setup_vacuum, freezer: FrozenDateTimeFactory
+) -> None:
+    """#135, the S6 MaxV after a restart: docked, no map shown, "retry" for hours while the cloud session
+    and the LAN work. Only the generic "map download failing" said anything, after three updates. The
+    vacuum's own repair says what is wrong once it has lasted 30 minutes; the first map clears it."""
+    vacuum = setup_vacuum(ROBOROCK)
+    vacuum.home.lan.roborock_map_name = "retry"
+    await vacuum.setup()
+    entry_id = vacuum.entry.entry_id
+
+    await vacuum.cycles(freezer, int(NOT_UPLOADED_REPAIR_AFTER / DEFAULT_UPDATE_INTERVAL) - 1, failing=None)
+    assert _not_uploaded_issue(hass, entry_id) is None, "not before 30 minutes"
+    assert _download_issue(hass, entry_id) is None
+    await vacuum.cycles(freezer, NOT_UPLOADED_CYCLES, failing=None)
+
+    issue = _not_uploaded_issue(hass, entry_id)
+    assert issue is not None
+    assert (issue.translation_key, issue.is_fixable, issue.severity) == (
+        "map_not_uploaded_no_map", False, ir.IssueSeverity.WARNING,
+    )
+    assert _download_issue(hass, entry_id) is None
+    assert set(issue.translation_placeholders) <= _placeholders(TRANSLATIONS["issues"][issue.translation_key])
+
+    err = await _force_update_failure(hass, vacuum)
+    assert err.translation_key == "map_not_uploaded_ongoing"
+    assert "map_not_uploaded_ongoing" in TRANSLATIONS["exceptions"]
+
+    vacuum.home.lan.roborock_map_name = ROBOROCK_MAP_NAME
+    await vacuum.cycles(freezer, int(FAILURE_BACKOFF[-1] / DEFAULT_UPDATE_INTERVAL) + 1, failing=None)
+    assert vacuum.entry.runtime_data.coordinator.data.status.name == "OK"
+    assert _not_uploaded_issue(hass, entry_id) is None
+
+
+def _placeholders(texts: dict) -> set[str]:
+    return set(re.findall(r"{(\w+)}", json.dumps(texts)))
+
+
+async def test_healthy_roborock_retries_raise_no_repair(
+    hass: HomeAssistant, setup_vacuum, freezer: FrozenDateTimeFactory
+) -> None:
+    """The S8 answers "retry" once or twice after a restart and at the start of a clean, then uploads;
+    docked, it answers "retry" at every hourly check. None of that is a stuck upload. Three answers at
+    a clean's start raised "map download failing" within 30 seconds before."""
+    vacuum = setup_vacuum(ROBOROCK)
+    vacuum.home.lan.roborock_map_name = "retry"
+    await vacuum.setup()
+    await vacuum.cycles(freezer, 1, failing=None)
+    vacuum.home.lan.roborock_map_name = ROBOROCK_MAP_NAME
+    await vacuum.cycles(freezer, 2 * CYCLES_PER_MINUTE, failing=None)
+    entry_id = vacuum.entry.entry_id
+
+    for _ in range(3):  # docked for hours, then a clean that starts with "retry"
+        vacuum.home.dock()
+        vacuum.home.lan.roborock_map_name = "retry"
+        await vacuum.cycles(freezer, 3 * HOUR_CYCLES, failing=None)
+        vacuum.home.start_cleaning()
+        await vacuum.cycles(freezer, 2 * int(NOT_UPLOADED_RETRY / DEFAULT_UPDATE_INTERVAL) + 1, failing=None)
+        vacuum.home.lan.roborock_map_name = ROBOROCK_MAP_NAME
+        vacuum.home.map_version += 1
+        await vacuum.cycles(freezer, CYCLES_PER_MINUTE, failing=None)
+
+    assert _not_uploaded_issue(hass, entry_id) is None
+    assert _download_issue(hass, entry_id) is None
+
+
+async def test_force_presses_alone_raise_no_not_uploaded_repair(
+    hass: HomeAssistant, setup_vacuum, freezer: FrozenDateTimeFactory
+) -> None:
+    """With "Update map" off, a vacuum without a map is asked once at start; then only "Force map
+    update" asks. A docked vacuum answers each press with "retry". The answer from the start hours ago
+    and a few presses within a minute are no 30 minutes of a stuck upload, and each press says so mildly."""
+    _enable_switch(hass)
+    mock_restore_cache(hass, [State(SWITCH, "off")])
+    vacuum = setup_vacuum(ROBOROCK)
+    vacuum.home.lan.roborock_map_name = "retry"
+    await vacuum.setup()
+    await vacuum.cycles(freezer, 5 * HOUR_CYCLES, failing=None)
+
+    for _ in range(6):
+        err = await _force_update_failure(hass, vacuum)
+        assert err.translation_key == "map_not_uploaded"
+        await vacuum.cycles(freezer, 1, failing=None)
+
+    assert _not_uploaded_issue(hass, vacuum.entry.entry_id) is None

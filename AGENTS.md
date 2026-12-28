@@ -324,6 +324,14 @@ this integration goes through Home Assistant's registries and states alone.
 Since Home Assistant 2026.8 a device belongs to one config entry, so the two
 cannot share a device.
 
+**The minimum Home Assistant, 2026.9, is in `hacs.json` and `README.md`, and no
+check holds it.** It is Better's minimum too. CI tests only the release
+`pyproject.toml` pins, so an older one breaks unseen: the suite passes on
+2026.9.0, eight tests fail on 2026.8.0, and on 2026.7.0 setup crashes beside
+Xiaomi Home, because its device registry has no
+`async_get_device_by_identifier`. When a sync brings a newer minimum from
+Better, move both files.
+
 **`except A | B` does not catch anything.** Python raises `TypeError` when it
 matches an exception against a union; only a tuple works. ruff's `B030` reports
 it, and the connector carried one until ruff arrived.
@@ -353,3 +361,13 @@ the same rule in `tests/ijai_map.py`, which builds synthetic iJai maps that way.
 `tests/log_secrets.py`, which hash a test password with MD5 as Xiaomi's login
 does. A sync from Better that moves these files raises them again; dismiss them
 the same way.
+
+The sync with Better 1.7.0 raised two more, both in tests kept as Better has
+them. #20 is `py/weak-sensitive-data-hashing` in `tests/test_config_flow.py`,
+the same MD5 of a test password, dismissed as "Won't fix". #21 is
+`py/incomplete-url-substring-sanitization` in `tests/test_command_region.py`,
+dismissed as "Used in tests": the test only picks which recorded requests to
+check, and its next assertion checks the whole host prefix.
+
+A new alert in shipped code, or under a rule not named here, is a question for
+the account owner and not a dismissal.

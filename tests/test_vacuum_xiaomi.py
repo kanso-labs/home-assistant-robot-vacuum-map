@@ -14,7 +14,6 @@ under test. `tests/fixtures/xiaomi/map.json` is a synthetic map, not taken from 
 from __future__ import annotations
 
 import base64
-import hashlib
 import json
 import logging
 import struct
@@ -24,8 +23,6 @@ from collections.abc import Iterator
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from Crypto.Cipher import AES
-from Crypto.Util.Padding import pad
 from vacuum_map_parser_base.config.color import ColorsPalette
 from vacuum_map_parser_base.config.image_config import ImageConfig
 from vacuum_map_parser_base.config.size import Sizes
@@ -35,19 +32,18 @@ from custom_components.robot_vacuum_map.connector.utils.exceptions import (
     FailedMapParseException,
 )
 from custom_components.robot_vacuum_map.connector.vacuums.base.model import VacuumConfig
+from custom_components.robot_vacuum_map.connector.xiaomi_cloud.client import ApiReply, FileDownload
 from custom_components.robot_vacuum_map.connector.vacuums.vacuum_xiaomi import (
     XiaomiCloudVacuum,
 )
 
-from .conftest import make_device
 from .fake_miio import FakeLanVacuum, lan_vacuum
 from .log_secrets import assert_no_secrets
+from .entries import make_device
+from .xiaomi_map import app_key, DEVICE_ID, encrypt_xiaomi_map, encrypt_xiaomi_map_raw, MAP_JSON, USER_ID
+from .logs import integration_records
 
-MAP_JSON = (Path(__file__).parent / "fixtures" / "xiaomi" / "map.json").read_text()
 MAP_ROOM_ID_ZERO_JSON = (Path(__file__).parent / "fixtures" / "xiaomi" / "map_room_id_zero.json").read_text()
-DEVICE_ID = "123456789"
-USER_ID = 2
-IV = b"ABCDEF1234123412"
 MAP_URL = "https://example.invalid/map"
 
 # Model names from upstream reports. The ones that are not 20 characters long
@@ -62,22 +58,10 @@ MODELS = [
 ]
 
 
-def app_key(model: str, device_id: str) -> bytes:
-    model_key = model[-16:].encode()
-    wrapped = AES.new(model_key, AES.MODE_CBC, IV).encrypt(pad(model_key + device_id.encode(), 16))
-    return hashlib.md5(wrapped).digest()
 
 
-def encrypt_xiaomi_map_raw(map_json: str, model: str, device_id: str) -> bytes:
-    """Raw AES-CBC ciphertext of zlib(map_json), without the `{"data": ...}` JSON envelope."""
-    cipher = AES.new(app_key(model, device_id), AES.MODE_CBC, IV)
-    return cipher.encrypt(pad(zlib.compress(map_json.encode()), 16))
 
 
-def encrypt_xiaomi_map(map_json: str, model: str, device_id: str) -> bytes:
-    """Build the cloud object the vacuum uploads, as the Xiaomi Home app reads it."""
-    data = encrypt_xiaomi_map_raw(map_json, model, device_id)
-    return json.dumps({"version": 2, "data": base64.b64encode(data).decode()}).encode()
 
 
 def encode_unencrypted_xiaomi_map(map_json: str) -> bytes:
@@ -88,10 +72,10 @@ def encode_unencrypted_xiaomi_map(map_json: str) -> bytes:
 def make_vacuum(model: str, raw_map: bytes) -> tuple[XiaomiCloudVacuum, MagicMock]:
     connector = MagicMock()
     connector.get_api_url = MagicMock(return_value="https://de.api.io.mi.com/app")
-    connector.execute_api_call_encrypted = AsyncMock(return_value={"result": {"url": MAP_URL}})
-    connector.get_raw_map_data = AsyncMock(return_value=raw_map)
+    connector.call_api = AsyncMock(return_value=ApiReply({"result": {"url": MAP_URL}}))
+    connector.download_file = AsyncMock(return_value=FileDownload(raw_map))
     config = VacuumConfig(
-        connector=connector,
+        client=connector,
         device_info=make_device(model=model, device_id=DEVICE_ID, user_id=USER_ID),
         server="de",
         device_id=DEVICE_ID,
@@ -123,9 +107,10 @@ async def test_xiaomi_map_decrypts_for_every_model_length(model: str, miot_devic
     raw_map = encrypt_xiaomi_map(MAP_JSON, model, DEVICE_ID)
     vacuum, connector = make_vacuum(model, raw_map)
 
-    map_data, returned_raw = await vacuum.get_map()
+    download = await vacuum.get_map()
+    map_data, returned_raw = download.map_data, download.raw_map_data
 
-    connector.get_raw_map_data.assert_awaited_once_with(MAP_URL)
+    connector.download_file.assert_awaited_once_with(MAP_URL)
     assert returned_raw == raw_map
     assert map_data.map_name == "0"
     assert map_data.image.dimensions.width == 10
@@ -193,7 +178,7 @@ async def test_map_that_is_not_in_xiaomi_format_fails_as_a_parse_error(model: st
     with pytest.raises(FailedMapParseException):
         await vacuum.get_map()
 
-    connector.get_raw_map_data.assert_awaited_once()
+    connector.download_file.assert_awaited_once()
     assert "enc_key" in vacuum.additional_data()
 
 
@@ -202,7 +187,7 @@ async def test_other_vendor_whose_map_is_in_xiaomi_format_still_works(miot_devic
     model = "roborock.vacuum.a15"
     vacuum, _ = make_vacuum(model, encrypt_xiaomi_map(MAP_JSON, model, DEVICE_ID))
 
-    map_data, _ = await vacuum.get_map()
+    map_data = (await vacuum.get_map()).map_data
 
     assert map_data.image.dimensions.width == 10
 
@@ -213,7 +198,8 @@ async def test_encrypted_raw_ciphertext_xiaomi_map_still_decrypts(miot_device: F
     raw_map = encrypt_xiaomi_map_raw(MAP_JSON, model, DEVICE_ID)
     vacuum, _ = make_vacuum(model, raw_map)
 
-    map_data, returned_raw = await vacuum.get_map()
+    download = await vacuum.get_map()
+    map_data, returned_raw = download.map_data, download.raw_map_data
 
     assert returned_raw == raw_map
     assert map_data.image.dimensions.width == 10
@@ -237,9 +223,10 @@ async def test_unencrypted_c107_xiaomi_map_decodes_and_parses(
     model = "xiaomi.vacuum.c107"
     vacuum, connector = make_vacuum(model, raw_map)
 
-    map_data, returned_raw = await vacuum.get_map()
+    download = await vacuum.get_map()
+    map_data, returned_raw = download.map_data, download.raw_map_data
 
-    connector.get_raw_map_data.assert_awaited_once_with(MAP_URL)
+    connector.download_file.assert_awaited_once_with(MAP_URL)
     assert returned_raw == raw_map
     assert map_data.map_name == "0"
     assert map_data.image.dimensions.width == 10
@@ -260,16 +247,16 @@ async def test_unencrypted_xiaomi_map_applies_unique_room_ids_and_live_data() ->
     objects = {"3": raw_map, "traj-17": raw_trajectory}
     base_url = "https://example.invalid/objects/"
 
-    async def file_url(_url: str, params: dict[str, str]) -> dict[str, object]:
+    async def file_url(_url: str, params: dict[str, str]) -> ApiReply:
         path = json.loads(params["data"])["obj_name"]
-        return {"code": 0, "result": {"url": base_url + path.split("/")[-1]}}
+        return ApiReply({"code": 0, "result": {"url": base_url + path.split("/")[-1]}})
 
-    async def download(url: str | None) -> bytes | None:
-        return objects.get(url.removeprefix(base_url)) if url else None
+    async def download(url: str | None) -> FileDownload:
+        return FileDownload(objects.get(url.removeprefix(base_url)) if url else None)
 
     vacuum, connector = make_vacuum(model, raw_map)
-    connector.execute_api_call_encrypted = AsyncMock(side_effect=file_url)
-    connector.get_raw_map_data = AsyncMock(side_effect=download)
+    connector.call_api = AsyncMock(side_effect=file_url)
+    connector.download_file = AsyncMock(side_effect=download)
 
     lan = FakeLanVacuum(
         model,
@@ -282,7 +269,8 @@ async def test_unencrypted_xiaomi_map_applies_unique_room_ids_and_live_data() ->
         },
     )
     with lan_vacuum(lan):
-        map_data, returned_raw = await vacuum.get_map()
+        download = await vacuum.get_map()
+    map_data, returned_raw = download.map_data, download.raw_map_data
 
     assert returned_raw == raw_map
     assert map_data.map_name == "3"
@@ -323,7 +311,7 @@ async def test_corrupt_wrong_key_and_non_dict_maps_fail_and_log_without_secrets(
     with pytest.raises(FailedMapParseException):
         await vacuum.get_map()
 
-    debug_messages = [r.getMessage() for r in caplog.records if r.levelno == logging.DEBUG]
+    debug_messages = [r.getMessage() for r in integration_records(caplog) if r.levelno == logging.DEBUG]
     assert any(f"Failed to read the {model} map (" in msg for msg in debug_messages)
     assert_no_secrets(
         caplog,

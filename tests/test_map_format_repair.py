@@ -17,32 +17,32 @@ from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.setup import async_setup_component
-from pytest_homeassistant.common import MockConfigEntry
+from .harness import MockConfigEntry
 
 import custom_components.robot_vacuum_map as integration
-from custom_components.robot_vacuum_map.config_flow import XiaomiCloudMapExtractorFlowHandler
 from custom_components.robot_vacuum_map.connector.model import (
     XiaomiCloudMapExtractorConnectorStatus as Status,
     XiaomiCloudMapExtractorData,
 )
 from custom_components.robot_vacuum_map.connector.vacuums.base.model import VacuumApi
 from custom_components.robot_vacuum_map.const import CONF_USED_MAP_API, DOMAIN
+from custom_components.robot_vacuum_map.defaults import default_colors, default_image_config
 
 from .const import ENTRY_DATA, MAC
+from .logs import integration_records
 
 ROBOROCK = "roborock.vacuum.s5e"
 
 
 def _entry(hass: HomeAssistant, model: str = ROBOROCK, used_api: str = "XIAOMI") -> MockConfigEntry:
-    flow = XiaomiCloudMapExtractorFlowHandler
     entry = MockConfigEntry(
         domain=DOMAIN,
         unique_id=MAC,
         title="Living room vacuum",
         data={**ENTRY_DATA, "model": model, CONF_USED_MAP_API: used_api},
         options={
-            "image_config": flow._default_image_config(),
-            "colors": flow._default_colors(),
+            "image_config": default_image_config(),
+            "colors": default_colors(),
             "room_colors": {},
             "drawables": ["charger", "path"],
             "sizes": {},
@@ -131,7 +131,7 @@ async def test_failure_is_logged_once(
     await entry.runtime_data.coordinator.async_refresh()
     await entry.runtime_data.coordinator.async_refresh()
 
-    lines = [r for r in caplog.records if r.levelno >= logging.WARNING and ROBOROCK in r.getMessage()]
+    lines = [r for r in integration_records(caplog, logging.WARNING) if ROBOROCK in r.getMessage()]
     assert len(lines) == 1
     assert "Roborock" in lines[0].getMessage()
 

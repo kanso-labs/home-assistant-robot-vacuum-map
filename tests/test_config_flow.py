@@ -1,7 +1,14 @@
-"""Config flow: cloud login, vacuum selection and entry creation."""
+"""Config flow: cloud login, vacuum selection and entry creation.
+
+What depends on the Xiaomi cloud's answers (the login, the device list and what it says of each
+vacuum) runs against the fake cloud with the real connector (`flow_cloud`): a `MagicMock`
+connector hands the flow tidy objects the real cloud does not always send. The `cloud_connector`
+mock remains for flow plumbing: errors no cloud answer produces, and reauth.
+"""
 
 from __future__ import annotations
 
+import hashlib
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -9,28 +16,30 @@ from homeassistant import config_entries
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
-from pytest_homeassistant.common import MockConfigEntry
+from .harness import MockConfigEntry
 
 from custom_components.robot_vacuum_map.config_flow import XiaomiCloudMapExtractorFlowHandler
+from custom_components.robot_vacuum_map.connector.xiaomi_cloud.client import XiaomiCloudClient
+from custom_components.robot_vacuum_map.defaults import default_options
 from custom_components.robot_vacuum_map.connector.utils.exceptions import (
     CaptchaRequiredException,
-    FailedLoginException,
     TwoFactorAuthRequiredException,
 )
 from custom_components.robot_vacuum_map.const import (
     CONF_CAPTCHA_CODE,
-    CONF_COLORS,
     CONF_DRAWABLES,
-    CONF_IMAGE_CONFIG,
     CONF_TWO_FACTOR_CODE,
     CONF_USED_MAP_API,
     DOMAIN,
 )
 
-from .conftest import make_device
-from .const import ENTRY_DATA, HOST, MAC, PASSWORD, TOKEN, USERNAME
+from .cloud import device_listing, list_devices_in
+from .const import ENTRY_DATA, HOST, MAC, PASSWORD, TOKEN, USERNAME, VACUUM_DEVICE
+from .fake_xiaomi import C_USER_ID, PASS_TOKEN, SERVICE_LOGIN_AUTH2, USER_ID, FakeXiaomiCloud
+from .entries import make_device, OPTIONS
 
-pytestmark = pytest.mark.usefixtures("no_store")
+# An entry the flow creates is set up with the mocked map connector: the map is not under test here.
+pytestmark = pytest.mark.usefixtures("no_store", "map_connector")
 
 
 async def _start_credentials_login(hass: HomeAssistant) -> dict:
@@ -57,9 +66,12 @@ async def _confirm(hass: HomeAssistant, result: dict, used_map_api: str = "VIOMI
     )
 
 
-async def test_credentials_login_creates_entry(hass: HomeAssistant, cloud_connector: MagicMock) -> None:
+async def test_credentials_login_creates_entry(
+    hass: HomeAssistant, flow_cloud: FakeXiaomiCloud, no_store: AsyncMock
+) -> None:
     result = await _submit_credentials(hass, await _start_credentials_login(hass))
-    cloud_connector.login_with_credentials.assert_awaited_once_with(USERNAME, PASSWORD)
+    [login] = flow_cloud.calls(SERVICE_LOGIN_AUTH2)
+    assert (login.params["user"], login.params["hash"]) == (USERNAME, hashlib.md5(PASSWORD.encode()).hexdigest().upper())
 
     result = await _confirm(hass, result)
 
@@ -68,12 +80,20 @@ async def test_credentials_login_creates_entry(hass: HomeAssistant, cloud_connec
     assert result["data"] == ENTRY_DATA
     assert result["result"].unique_id == MAC
     options = result["options"]
-    assert {CONF_IMAGE_CONFIG, CONF_COLORS, CONF_DRAWABLES} <= options.keys()
+    assert options == default_options()
     assert "room_names" not in options[CONF_DRAWABLES]
+    mac, session = no_store.await_args.args[1:]
+    assert mac.lower() == MAC
+    assert (str(session.user_id), session.c_user_id, session.pass_token) == (USER_ID, C_USER_ID, PASS_TOKEN)
+    assert (session.service_token, session.server) == ("flow-service-token", "de")
+    # The stored session finds the vacuum again after a restart, without another password login.
+    restored = await XiaomiCloudClient.from_config(session, flow_cloud.session_creator)
+    assert [device.device_id for device in await restored.get_devices("de")] == [VACUUM_DEVICE["device_id"]]
+    assert flow_cloud.password_login_count() == 1
 
 
 async def test_confirm_data_suggests_cloud_values_and_detected_api(
-    hass: HomeAssistant, cloud_connector: MagicMock
+    hass: HomeAssistant, flow_cloud: FakeXiaomiCloud
 ) -> None:
     result = await _submit_credentials(hass, await _start_credentials_login(hass))
 
@@ -81,13 +101,14 @@ async def test_confirm_data_suggests_cloud_values_and_detected_api(
     assert defaults == {"host": HOST, "token": TOKEN, CONF_USED_MAP_API: "VIOMI"}
 
 
-async def test_failed_login_shows_error_and_allows_retry(hass: HomeAssistant, cloud_connector: MagicMock) -> None:
-    cloud_connector.login_with_credentials.side_effect = [FailedLoginException(), "user_id"]
+async def test_failed_login_shows_error_and_allows_retry(hass: HomeAssistant, flow_cloud: FakeXiaomiCloud) -> None:
+    flow_cloud.password_login("invalid")
     result = await _submit_credentials(hass, await _start_credentials_login(hass))
 
     assert result["type"] is FlowResultType.FORM
     assert result["errors"] == {"base": "cloud_login_error"}
 
+    flow_cloud.password_login("ok")
     result = await _submit_credentials(hass, result)
     assert result["step_id"] == "confirm_data"
 
@@ -154,8 +175,8 @@ async def test_two_factor_then_login(hass: HomeAssistant, cloud_connector: Magic
     assert result["type"] is FlowResultType.CREATE_ENTRY
 
 
-async def test_no_vacuums_in_account_aborts(hass: HomeAssistant, cloud_connector: MagicMock) -> None:
-    cloud_connector.get_devices.return_value = [make_device(spec_type="urn:miot-spec-v2:device:light:0000A001")]
+async def test_no_vacuums_in_account_aborts(hass: HomeAssistant, flow_cloud: FakeXiaomiCloud) -> None:
+    list_devices_in(flow_cloud, "de", device_listing(spec_type="urn:miot-spec-v2:device:light:0000A001"))
     result = await _submit_credentials(hass, await _start_credentials_login(hass))
 
     assert result["type"] is FlowResultType.ABORT
@@ -163,13 +184,11 @@ async def test_no_vacuums_in_account_aborts(hass: HomeAssistant, cloud_connector
 
 
 async def test_vacuum_listed_in_several_regions_offers_the_one_where_it_is_online(
-    hass: HomeAssistant, cloud_connector: MagicMock
+    hass: HomeAssistant, flow_cloud: FakeXiaomiCloud
 ) -> None:
     """#75: a stale offline cn copy is not offered next to the online listing."""
-    cloud_connector.get_devices.return_value = [
-        make_device(server="cn", is_online=False),
-        make_device(server="de", is_online=True),
-    ]
+    list_devices_in(flow_cloud, "cn", device_listing(isOnline=False))
+    list_devices_in(flow_cloud, "de", device_listing(isOnline=True))
     result = await _confirm(hass, await _submit_credentials(hass, await _start_credentials_login(hass)))
 
     assert result["type"] is FlowResultType.CREATE_ENTRY
@@ -177,9 +196,10 @@ async def test_vacuum_listed_in_several_regions_offers_the_one_where_it_is_onlin
 
 
 async def test_vacuum_in_several_regions_the_cloud_cannot_tell_apart_lets_the_user_pick(
-    hass: HomeAssistant, cloud_connector: MagicMock
+    hass: HomeAssistant, flow_cloud: FakeXiaomiCloud
 ) -> None:
-    cloud_connector.get_devices.return_value = [make_device(server="cn"), make_device(server="de")]
+    list_devices_in(flow_cloud, "cn", device_listing(without=("isOnline",)))
+    list_devices_in(flow_cloud, "de", device_listing(without=("isOnline",)))
     result = await _submit_credentials(hass, await _start_credentials_login(hass))
 
     assert result["step_id"] == "select_vacuum"
@@ -187,9 +207,9 @@ async def test_vacuum_in_several_regions_the_cloud_cannot_tell_apart_lets_the_us
     assert sorted(o["value"] for o in options) == ["cn_123456789", "de_123456789"]
 
 
-async def test_several_vacuums_ask_which_one(hass: HomeAssistant, cloud_connector: MagicMock) -> None:
-    second = make_device(device_id="987", name="Upstairs", mac="11:22:33:44:55:66", local_ip="192.168.1.51")
-    cloud_connector.get_devices.return_value = [make_device(), second]
+async def test_several_vacuums_ask_which_one(hass: HomeAssistant, flow_cloud: FakeXiaomiCloud) -> None:
+    second = device_listing(did="987", name="Upstairs", mac="11:22:33:44:55:66", localip="192.168.1.51")
+    list_devices_in(flow_cloud, "de", device_listing(), second)
     result = await _submit_credentials(hass, await _start_credentials_login(hass))
 
     assert result["type"] is FlowResultType.FORM
@@ -205,7 +225,7 @@ async def test_several_vacuums_ask_which_one(hass: HomeAssistant, cloud_connecto
     assert result["result"].unique_id == "11:22:33:44:55:66"
 
 
-async def test_same_vacuum_twice_aborts(hass: HomeAssistant, cloud_connector: MagicMock) -> None:
+async def test_same_vacuum_twice_aborts(hass: HomeAssistant, flow_cloud: FakeXiaomiCloud) -> None:
     MockConfigEntry(domain=DOMAIN, unique_id=MAC, data={**ENTRY_DATA, "host": "192.168.1.99"}).add_to_hass(hass)
     result = await _confirm(hass, await _submit_credentials(hass, await _start_credentials_login(hass)))
 
@@ -214,7 +234,7 @@ async def test_same_vacuum_twice_aborts(hass: HomeAssistant, cloud_connector: Ma
 
 
 async def test_roborock_unreachable_shows_error(
-    hass: HomeAssistant, cloud_connector: MagicMock, monkeypatch: pytest.MonkeyPatch
+    hass: HomeAssistant, flow_cloud: FakeXiaomiCloud, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(XiaomiCloudMapExtractorFlowHandler, "_validate_vacuum", AsyncMock(return_value=False))
     result = await _submit_credentials(hass, await _start_credentials_login(hass))
@@ -239,14 +259,6 @@ async def test_device_list_error_shows_retry_form(hass: HomeAssistant, cloud_con
 # (source import, no unique_id, possibly no MAC) and imported from the original integration
 # (unique_id = MAC). The host the user confirms may differ from the stored one (DHCP, typo).
 OLD_HOST = "192.168.1.10"
-OPTIONS = {
-    "image_config": XiaomiCloudMapExtractorFlowHandler._default_image_config(),
-    "colors": XiaomiCloudMapExtractorFlowHandler._default_colors(),
-    "room_colors": {"16": [10, 20, 30, 255]},
-    "drawables": ["charger", "path"],
-    "sizes": {},
-    "texts": [],
-}
 
 
 def _yaml_imported_entry(**data) -> MockConfigEntry:
@@ -272,7 +284,7 @@ def _entry_imported_from_original() -> MockConfigEntry:
     )
 
 
-async def _reauth_until_confirm(hass: HomeAssistant, entry: MockConfigEntry) -> dict:
+async def _reauth_login(hass: HomeAssistant, entry: MockConfigEntry) -> dict:
     result = await entry.start_reauth_flow(hass)
     assert result["type"] is FlowResultType.FORM
     assert result["step_id"] == "reauth_confirm"
@@ -282,6 +294,13 @@ async def _reauth_until_confirm(hass: HomeAssistant, entry: MockConfigEntry) -> 
     assert result["menu_options"] == ["auth_saved_credentials", "auth_credentials", "auth_qr"]
     result = await hass.config_entries.flow.async_configure(result["flow_id"], {"next_step_id": "auth_credentials"})
     return await _submit_credentials(hass, result)
+
+
+async def _cloud_changed(hass: HomeAssistant, result: dict, choice: str) -> dict:
+    """Reauth only logs in; Xiaomi listing another IP address is offered at the end, never written unasked."""
+    assert result["type"] is FlowResultType.MENU, result
+    assert result["step_id"] == "reauth_cloud_changed"
+    return await hass.config_entries.flow.async_configure(result["flow_id"], {"next_step_id": choice})
 
 
 @pytest.mark.parametrize(
@@ -297,12 +316,13 @@ async def test_reauth_with_changed_host_updates_and_reloads_entry(
     entry = make_entry()
     entry.add_to_hass(hass)
 
-    result = await _confirm(hass, await _reauth_until_confirm(hass, entry))
+    result = await _cloud_changed(hass, await _reauth_login(hass, entry), "reauth_cloud_use")
     await hass.async_block_till_done()
 
     assert result["type"] is FlowResultType.ABORT
     assert result["reason"] == "reauth_successful"
-    assert entry.data == {**ENTRY_DATA, "used_map_api": "VIOMI"}
+    # The stored map format stays: reauth never changes it (the YAML import stores none).
+    assert entry.data == {**ENTRY_DATA, "used_map_api": make_entry().data["used_map_api"]}
     assert entry.options == OPTIONS
     assert entry.unique_id == MAC
     assert entry.state is ConfigEntryState.LOADED
@@ -313,16 +333,17 @@ async def test_reauth_with_changed_host_updates_and_reloads_entry(
 async def test_reauth_keeps_the_region_of_a_vacuum_listed_in_several(
     hass: HomeAssistant, cloud_connector: MagicMock, map_connector: MagicMock
 ) -> None:
-    """#75: Xiaomi also lists the de vacuum in cn; reauth offers the configured region, not a choice."""
+    """#75: Xiaomi also lists the de vacuum in cn; reauth keeps the configured region, no choice."""
     cloud_connector.get_devices.return_value = [make_device(server="cn"), make_device(server="de")]
     entry = _yaml_imported_entry()
     entry.add_to_hass(hass)
 
-    result = await _confirm(hass, await _reauth_until_confirm(hass, entry))
+    result = await _cloud_changed(hass, await _reauth_login(hass, entry), "reauth_cloud_keep")
     await hass.async_block_till_done()
 
     assert result["reason"] == "reauth_successful"
     assert entry.data["server"] == "de"
+    assert entry.data["host"] == OLD_HOST
 
 
 async def test_reauth_yaml_entry_without_mac_gets_unique_id(
@@ -332,12 +353,13 @@ async def test_reauth_yaml_entry_without_mac_gets_unique_id(
     entry = _yaml_imported_entry(mac=None, device_id=None)
     entry.add_to_hass(hass)
 
-    result = await _confirm(hass, await _reauth_until_confirm(hass, entry))
+    result = await _cloud_changed(hass, await _reauth_login(hass, entry), "reauth_cloud_keep")
     await hass.async_block_till_done()
 
     assert result["reason"] == "reauth_successful"
     assert entry.unique_id == MAC
     assert entry.data["mac"] == MAC
+    assert entry.data["device_id"] == ENTRY_DATA["device_id"]
     assert entry.state is ConfigEntryState.LOADED
 
 
@@ -346,18 +368,34 @@ async def test_reauth_yaml_entry_without_mac_gets_unique_id(
     [_yaml_imported_entry, _entry_imported_from_original],
     ids=["imported_from_yaml", "imported_from_original"],
 )
-async def test_reauth_with_another_vacuum_aborts(
+async def test_reauth_with_an_account_without_the_vacuum_changes_nothing(
     hass: HomeAssistant, cloud_connector: MagicMock, no_store: AsyncMock, make_entry
 ) -> None:
     entry = make_entry()
     entry.add_to_hass(hass)
     cloud_connector.get_devices.return_value = [make_device(device_id="987", mac="11:22:33:44:55:66")]
 
-    result = await _confirm(hass, await _reauth_until_confirm(hass, entry))
+    result = await _reauth_login(hass, entry)
+
+    assert result["type"] is FlowResultType.FORM
+    assert result["step_id"] == "reauth_vacuum_not_in_account"
+    assert entry.data["host"] == OLD_HOST
+    assert entry.data["password"] == "old-password"
+    no_store.assert_not_awaited()
+
+
+async def test_reauth_with_another_vacuum_under_the_device_id_aborts(
+    hass: HomeAssistant, cloud_connector: MagicMock, no_store: AsyncMock
+) -> None:
+    """The MAC tells vacuums apart: a listing with the entry's device id but another MAC is not this vacuum."""
+    entry = _entry_imported_from_original()
+    entry.add_to_hass(hass)
+    cloud_connector.get_devices.return_value = [make_device(mac="11:22:33:44:55:66")]
+
+    result = await _reauth_login(hass, entry)
 
     assert result["type"] is FlowResultType.ABORT
     assert result["reason"] == "reauth_wrong_vacuum"
-    assert entry.data["host"] == OLD_HOST
     assert entry.data["password"] == "old-password"
     no_store.assert_not_awaited()
 
@@ -395,12 +433,20 @@ async def test_user_flow_does_not_take_over_another_vacuums_entry_on_same_host(
     assert other.data["mac"] == "11:22:33:44:55:66"
 
 
+async def _submit_shown_values(hass: HomeAssistant, result: dict, **changes: str) -> dict:
+    """Submits the confirm form the way the frontend does: with the values it shows."""
+    assert result["type"] is FlowResultType.FORM, result
+    assert result["step_id"] == "confirm_data"
+    shown = {str(key): key.default() for key in result["data_schema"].schema}
+    return await hass.config_entries.flow.async_configure(result["flow_id"], {**shown, **changes})
+
+
 NOT_HEX_TOKEN = "z" * 32
 
 
 @pytest.mark.parametrize("used_map_api", ["ROBOROCK", "VIOMI"])
 async def test_token_that_is_not_32_hex_characters_is_a_field_error(
-    hass: HomeAssistant, cloud_connector: MagicMock, used_map_api: str
+    hass: HomeAssistant, flow_cloud: FakeXiaomiCloud, used_map_api: str
 ) -> None:
     """Never "Unknown error", never an entry that can't talk to the vacuum."""
     result = await _submit_credentials(hass, await _start_credentials_login(hass))
@@ -416,7 +462,7 @@ async def test_token_that_is_not_32_hex_characters_is_a_field_error(
 
 
 async def test_token_pasted_with_spaces_is_stored_without_them(
-    hass: HomeAssistant, cloud_connector: MagicMock
+    hass: HomeAssistant, flow_cloud: FakeXiaomiCloud
 ) -> None:
     result = await _submit_credentials(hass, await _start_credentials_login(hass))
 
@@ -428,9 +474,59 @@ async def test_token_pasted_with_spaces_is_stored_without_them(
     assert result["data"]["token"] == TOKEN
 
 
-async def test_vacuum_without_a_mac_aborts_with_a_reason(hass: HomeAssistant, cloud_connector: MagicMock) -> None:
-    cloud_connector.get_devices.return_value = [make_device(mac=None)]
+@pytest.mark.parametrize("listing", [{"token": ""}, {"token": None}, {}], ids=["empty", "null", "missing"])
+async def test_vacuum_listed_without_a_token_asks_for_one(
+    hass: HomeAssistant, flow_cloud: FakeXiaomiCloud, no_store: AsyncMock, listing: dict
+) -> None:
+    """Xiaomi lists some devices without their token: the form says so, never "Unknown error", and
+    the token the user then types in is the one stored."""
+    list_devices_in(flow_cloud, "de", device_listing(without=() if listing else ("token",), **listing))
+    result = await _submit_credentials(hass, await _start_credentials_login(hass))
+
+    result = await _submit_shown_values(hass, result)
+    assert result["type"] is FlowResultType.FORM
+    assert result["errors"] == {"token": "invalid_token"}
+    no_store.assert_not_awaited()
+
+    result = await _submit_shown_values(hass, result, token=TOKEN)
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert result["data"]["token"] == TOKEN
+
+
+@pytest.mark.parametrize(
+    ("listed", "stored"), [(TOKEN.upper(), TOKEN.upper()), (f" {TOKEN}\n", TOKEN)], ids=["upper-case", "padded"]
+)
+async def test_vacuum_listed_with_an_odd_but_usable_token_is_set_up(
+    hass: HomeAssistant, flow_cloud: FakeXiaomiCloud, listed: str, stored: str
+) -> None:
+    list_devices_in(flow_cloud, "de", device_listing(token=listed))
+    result = await _submit_shown_values(hass, await _submit_credentials(hass, await _start_credentials_login(hass)))
+
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert result["data"]["token"] == stored
+
+
+@pytest.mark.parametrize("listed", [NOT_HEX_TOKEN, TOKEN[:-1], TOKEN + "0"], ids=["not-hex", "short", "long"])
+async def test_vacuum_listed_with_an_unusable_token_is_a_field_error(
+    hass: HomeAssistant, flow_cloud: FakeXiaomiCloud, listed: str
+) -> None:
+    """A token python-miio can't use would fail every update: the form asks for a correct one."""
+    list_devices_in(flow_cloud, "de", device_listing(token=listed))
+    result = await _submit_shown_values(hass, await _submit_credentials(hass, await _start_credentials_login(hass)))
+
+    assert result["type"] is FlowResultType.FORM
+    assert result["errors"] == {"token": "invalid_token"}
+    assert not hass.config_entries.async_entries(DOMAIN)
+
+
+@pytest.mark.parametrize("listing", [{"mac": ""}, {"mac": None}, {}], ids=["empty", "null", "missing"])
+async def test_vacuum_without_a_mac_aborts_with_a_reason(
+    hass: HomeAssistant, flow_cloud: FakeXiaomiCloud, no_store: AsyncMock, listing: dict
+) -> None:
+    list_devices_in(flow_cloud, "de", device_listing(without=() if listing else ("mac",), **listing))
     result = await _submit_credentials(hass, await _start_credentials_login(hass))
 
     assert result["type"] is FlowResultType.ABORT
     assert result["reason"] == "vacuum_without_mac"
+    no_store.assert_not_awaited()
+    assert not hass.config_entries.async_entries(DOMAIN)

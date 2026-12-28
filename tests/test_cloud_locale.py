@@ -8,13 +8,13 @@ import warnings
 import pytest
 from homeassistant.util import dt as dt_util
 
-from custom_components.robot_vacuum_map.connector.xiaomi_cloud.connector import XiaomiCloudConnector
+from custom_components.robot_vacuum_map.connector.xiaomi_cloud.client import XiaomiCloudClient
 
 LOCALE_VARIABLES = ("LC_ALL", "LC_CTYPE", "LANG", "LANGUAGE")
 
 
-def _connector() -> XiaomiCloudConnector:
-    return XiaomiCloudConnector(lambda: None, server="de")
+def _connector() -> XiaomiCloudClient:
+    return XiaomiCloudClient(lambda: None, server="de")
 
 
 @pytest.fixture(autouse=True)
@@ -43,7 +43,7 @@ def test_locale_from_the_environment(monkeypatch: pytest.MonkeyPatch, environmen
     for name, value in environment.items():
         monkeypatch.setenv(name, value)
 
-    assert _connector()._locale == expected
+    assert _connector()._session.locale == expected
 
 
 def test_no_deprecated_locale_call() -> None:
@@ -68,6 +68,6 @@ async def test_timezone_uses_home_assistant_default_without_blocking_io(
     previous = dt_util.get_default_time_zone()
     dt_util.set_default_time_zone(tz)
     try:
-        assert _connector()._timezone == expected
+        assert _connector()._session.timezone == expected
     finally:
         dt_util.set_default_time_zone(previous)

@@ -13,7 +13,8 @@ from collections.abc import Iterable, Mapping
 
 import pytest
 
-from .const import HOST, TOKEN
+from .logs import is_slow_callback_warning
+from .const import HOST, TOKEN, VACUUM_DEVICE
 from .fake_xiaomi import CAPTCHA_ICK, IDENTITY_SESSION, NEW_SSECURITY, PASS_TOKEN, SSECURITY, VERIFY_CONTEXT
 
 PASSWORD = "made-up-password"
@@ -41,12 +42,17 @@ SESSION_SECRETS = {
     "device token": TOKEN,
     # python-miio names it in its errors ("Unable to discover the device 192.168.1.50").
     "vacuum host": HOST,
+    # The Xiaomi device id: cloud RPC URLs carry it, and so does Roborock's map name
+    # ("robomap%2F<did>%2F<n>", upstream #697).
+    "device id": VACUUM_DEVICE["device_id"],
 }
 
 
 def log_text(caplog: pytest.LogCaptureFixture) -> str:
     records = [*caplog.get_records("setup"), *caplog.get_records("call")]
     records += [record for record in caplog.records if record not in records]  # teardown, when checked there
+    # asyncio's debug-mode repr of a slow task can quote a fake's own assertion message; not our log.
+    records = [record for record in records if not is_slow_callback_warning(record)]
     assert records, "the scenario logged nothing, so it proves nothing"
     return "\n".join(f"{record.getMessage()} {record.exc_text or ''}" for record in records)
 

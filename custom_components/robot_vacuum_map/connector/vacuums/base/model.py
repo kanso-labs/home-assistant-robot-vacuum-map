@@ -11,7 +11,7 @@ from vacuum_map_parser_base.config.size import Sizes
 from vacuum_map_parser_base.config.text import Text
 
 from ...health import HealthRecorder
-from ...xiaomi_cloud.connector import XiaomiCloudConnector, XiaomiCloudDeviceInfo
+from ...xiaomi_cloud.client import XiaomiCloudClient, XiaomiCloudDeviceInfo
 
 
 class LiveProperties(Protocol):
@@ -27,11 +27,12 @@ class LiveProperties(Protocol):
         """The vacuum's activity, which stands in for its status."""
 
 
-@dataclass
+@dataclass(kw_only=True)
 class VacuumConfig:
-    connector: XiaomiCloudConnector
+    client: XiaomiCloudClient
     device_info: XiaomiCloudDeviceInfo
-    server: str
+    # None until the vacuum's region is known: the client then uses its own.
+    server: str | None
     device_id: str
     host: str
     token: str
@@ -76,7 +77,7 @@ class VacuumApi(StrEnum):
             return None
 
     @staticmethod
-    def detect(vacuum_model: str) -> VacuumApi | None:
+    def detect(vacuum_model: str) -> VacuumApi:
         if vacuum_model in API_EXCEPTIONS:
             return API_EXCEPTIONS[vacuum_model]
 
@@ -87,6 +88,28 @@ class VacuumApi(StrEnum):
         if len(filtered) > 0:
             return filtered[0][0]
         return VacuumApi.UNSUPPORTED
+
+
+class UnsupportedCause(StrEnum):
+    """Why a config entry's map format is UNSUPPORTED, for its placeholder, repair and health record."""
+
+    # No release reads this model yet.
+    UNSUPPORTED_MODEL = "unsupported_model"
+    # The stored format is unknown to this version: a newer release or another fork of the original wrote it.
+    UNKNOWN_MAP_FORMAT = "unknown_map_format"
+    # Stored as unsupported, but this version reads the model (the `map_format_upgrade` repair).
+    FORMAT_UPGRADE_AVAILABLE = "format_upgrade_available"
+
+
+def unsupported_cause(used_map_api: str | None, vacuum_model: str) -> UnsupportedCause | None:
+    """Why the format stored in a config entry is UNSUPPORTED, or None when this version reads it."""
+    if VacuumApi.configured(used_map_api, vacuum_model) is not VacuumApi.UNSUPPORTED:
+        return None
+    if used_map_api and VacuumApi.known(used_map_api) is None:
+        return UnsupportedCause.UNKNOWN_MAP_FORMAT
+    if VacuumApi.detect(vacuum_model) not in (None, VacuumApi.UNSUPPORTED):
+        return UnsupportedCause.FORMAT_UPGRADE_AVAILABLE
+    return UnsupportedCause.UNSUPPORTED_MODEL
 
 
 AVAILABLE_APIS = {

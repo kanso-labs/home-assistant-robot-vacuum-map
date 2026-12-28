@@ -1,22 +1,22 @@
 """The form error a failed login or device list shows: what the user can do about it."""
 from __future__ import annotations
 
-import logging
 import string
 
 from aiohttp import ClientError
 
+from . import _LOGGER
 from ..connector.utils.exceptions import (
+    CloudRefusedException,
+    SessionRefusedException,
     XiaomiCloudMapExtractorException,
     FailedLoginException,
     FailedConnectionException,
     RetryLaterException,
 )
 
-# Logged under the config flow's name, as before the split, so logger settings keep applying.
-_LOGGER = logging.getLogger(f"{__package__.rpartition('.')[0]}.config_flow")
 
-# Errors that mean Xiaomi could not be reached, whether or not the connector wrapped them.
+# Errors that mean Xiaomi could not be reached, whether or not the cloud client wrapped them.
 CONNECTION_ERRORS = (FailedConnectionException, RetryLaterException, ClientError, TimeoutError)
 
 def valid_token(value: object) -> str | None:
@@ -35,6 +35,8 @@ def valid_token(value: object) -> str | None:
 
 def login_error(error: Exception) -> str:
     """The form error for a failed login: what the user can do about it."""
+    if isinstance(error, CloudRefusedException):
+        return "cloud_refused"
     if isinstance(error, CONNECTION_ERRORS):
         return "cannot_connect"
     if isinstance(error, XiaomiCloudMapExtractorException):
@@ -45,6 +47,9 @@ def login_error(error: Exception) -> str:
 
 def device_list_error(error: Exception) -> str:
     """The form error for a device list that failed right after logging in."""
+    if isinstance(error, (CloudRefusedException, SessionRefusedException)):
+        # Xiaomi answered and refused the fresh session: logging in again would not change that.
+        return "cloud_refused"
     if isinstance(error, CONNECTION_ERRORS):
         return "cannot_connect"
     if isinstance(error, FailedLoginException):

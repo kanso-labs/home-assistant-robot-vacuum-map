@@ -26,12 +26,13 @@ from vacuum_map_parser_base.config.color import ColorsPalette, SupportedColor
 from vacuum_map_parser_base.config.drawable import Drawable
 from vacuum_map_parser_base.config.image_config import ImageConfig, TrimConfig
 from vacuum_map_parser_base.config.size import Sizes, Size
+from vacuum_map_parser_base.config.text import Text
 
 from .button import FORCE_UPDATE_KEY
 from .connector import XiaomiCloudMapExtractorConnector
 from .connector.model import XiaomiCloudMapExtractorConnectorConfiguration
-from .connector.xiaomi_cloud.connector import XiaomiCloudConnectorConfig
-from .connector.vacuums.base.model import VacuumApi
+from .connector.xiaomi_cloud.client import XiaomiCloudClientConfig
+from .connector.vacuums.base.model import VacuumApi, unsupported_cause
 from .const import (
     CONF_SERVER,
     CONF_USED_MAP_API,
@@ -51,10 +52,17 @@ from .const import (
     DOMAIN,
 )
 from .coordinator import XiaomiCloudMapExtractorDataUpdateCoordinator
-from .issues import async_check_format_upgrade, async_clear_entry_state, async_warn_unknown_format, issue_ids
+from .issues import (
+    async_check_format_upgrade,
+    async_check_settings,
+    async_check_unsupported,
+    async_clear_entry_state,
+    async_warn_unknown_format,
+    issue_ids,
+)
 from .store import remove_connector_config, restore_connector_config, save_connector_config
 from .types import XiaomiCloudMapExtractorConfigEntry, XiaomiCloudMapExtractorRuntimeData
-from .unique_id import async_fill_unique_id
+from .unique_id import async_fill_unique_id, async_follow_device_id
 from .xiaomi_home import XiaomiHomeProperties, xiaomi_home_device_id
 
 _LOGGER = logging.getLogger(__name__)
@@ -88,9 +96,13 @@ def _async_enable_force_update_button(
 
 async def async_setup_entry(hass: HomeAssistant, entry: XiaomiCloudMapExtractorConfigEntry) -> bool:
     async_fill_unique_id(hass, entry)
+    async_follow_device_id(hass, entry)
     _async_enable_force_update_button(hass, entry)
     async_warn_unknown_format(hass, entry)
     async_check_format_upgrade(hass, entry)
+    async_check_unsupported(hass, entry)
+    async_check_settings(hass, entry)
+    settings = entry.data
     xcme_configuration = to_configuration(entry)
     # Xiaomi Home, when it has the same vacuum: its device is the map device's via_device, and its entities
     # tell the vacuum's status and live properties before the vacuum is asked (xiaomi_home.py).
@@ -99,26 +111,29 @@ async def async_setup_entry(hass: HomeAssistant, entry: XiaomiCloudMapExtractorC
     if via_device_id is not None:
         xiaomi_home = XiaomiHomeProperties(hass, via_device_id)
         xcme_configuration.live_properties = xiaomi_home
+    # Only a YAML import the cloud lookup failed for lacks the MAC, and to_configuration starts reauth for it.
+    mac = xcme_configuration.mac
+    assert mac is not None
 
     def session_creator() -> ClientSession:
         return async_create_clientsession(hass)
 
     unreadable_session: list[str] = []
-    connector_config = await restore_connector_config(hass, xcme_configuration.mac, unreadable_session.append)
+    session_config = await restore_connector_config(hass, mac, unreadable_session.append)
 
-    async def session_saver(config: XiaomiCloudConnectorConfig) -> None:
+    async def session_saver(config: XiaomiCloudClientConfig) -> None:
         # Renewed sessions and background logins must survive a restart, otherwise every restart
         # after the stored session expires means another password login (and another captcha).
-        await save_connector_config(hass, xcme_configuration.mac, config)
+        await save_connector_config(hass, mac, config)
 
     xcme_connector = XiaomiCloudMapExtractorConnector(
-        session_creator, xcme_configuration, connector_config, session_saver
+        session_creator, xcme_configuration, session_config, session_saver
     )
     for error_type in unreadable_session:
         xcme_connector.health.record(
             "cloud_session", "degraded", "stored_session_unreadable", {"error_type": error_type}
         )
-    xcme_update_coordinator = XiaomiCloudMapExtractorDataUpdateCoordinator(hass, xcme_connector, entry)
+    xcme_update_coordinator = XiaomiCloudMapExtractorDataUpdateCoordinator(hass, xcme_connector, entry, settings)
     # Set before the first refresh so a reauth flow started by it can read why it was started.
     entry.runtime_data = XiaomiCloudMapExtractorRuntimeData(xcme_update_coordinator, via_device_id)
     await xcme_update_coordinator.async_config_entry_first_refresh()
@@ -159,7 +174,8 @@ def to_configuration(entry: XiaomiCloudMapExtractorConfigEntry) -> XiaomiCloudMa
     token = entry.data[CONF_TOKEN]
     device_id = entry.data[CONF_DEVICE_ID]
     if device_id is None:
-        raise ConfigEntryAuthFailed()
+        # Imported from YAML while the cloud lookup failed: logging in once fills in the device.
+        raise ConfigEntryAuthFailed(translation_domain=DOMAIN, translation_key="vacuum_not_looked_up")
     model = entry.data[CONF_MODEL]
     mac = entry.data[CONF_MAC]
     username = entry.data[CONF_USERNAME]
@@ -197,26 +213,26 @@ def to_configuration(entry: XiaomiCloudMapExtractorConfigEntry) -> XiaomiCloudMa
             "Skipping map options this version doesn't know (%s); open the options to save them again",
             ", ".join(sorted(unknown)),
         )
-    texts = []
+    texts: list[Text] = []
 
-    config = XiaomiCloudMapExtractorConnectorConfiguration(
-        host,
-        token,
-        username,
-        password,
-        server,
-        used_api,
-        device_id,
-        mac,
-        model,
-        image_config,
-        colors,
-        drawables,
-        sizes,
-        texts,
-        fit_to_explored,
+    return XiaomiCloudMapExtractorConnectorConfiguration(
+        host=host,
+        token=token,
+        username=username,
+        password=password,
+        server=server,
+        used_api=used_api,
+        device_id=device_id,
+        mac=mac,
+        model=model,
+        image_config=image_config,
+        colors=colors,
+        drawables=drawables,
+        sizes=sizes,
+        texts=texts,
+        fit_to_explored=fit_to_explored,
+        unsupported_cause=unsupported_cause(entry.data[CONF_USED_MAP_API], model),
     )
-    return config
 
 
 def _known[E: Enum](kind: type[E], value: Any, unknown: list[str]) -> E | None:

@@ -6,13 +6,14 @@ from homeassistant.core import callback
 from .const import DOMAIN
 from .flow.login import LoginSteps
 from .flow.reauth import ReauthSteps
+from .flow.reconfigure import ReconfigureSteps
 from .flow.vacuum import VacuumSteps
 from .options_flow import XiaomiCloudMapExtractorOptionsFlowHandler
 from .types import XiaomiCloudMapExtractorConfigEntry
 
 
 # noinspection PyTypeChecker,PyBroadException
-class XiaomiCloudMapExtractorFlowHandler(LoginSteps, ReauthSteps, VacuumSteps, domain=DOMAIN):
+class XiaomiCloudMapExtractorFlowHandler(LoginSteps, ReauthSteps, ReconfigureSteps, VacuumSteps, domain=DOMAIN):
     VERSION = 1
 
     @staticmethod

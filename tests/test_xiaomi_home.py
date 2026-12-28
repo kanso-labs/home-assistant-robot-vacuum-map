@@ -6,13 +6,14 @@ import pytest
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
-from pytest_homeassistant.common import MockConfigEntry
 
 from custom_components.robot_vacuum_map.xiaomi_home import (
     XIAOMI_HOME_DOMAIN,
     XiaomiHomeProperties,
     xiaomi_home_device_id,
 )
+
+from .harness import MockConfigEntry
 
 # Unique ids as Xiaomi Home made them on a real S20+, with its device id.
 PREFIX = "xiaomi_home.xiaomi_us_123456789_b108gl"

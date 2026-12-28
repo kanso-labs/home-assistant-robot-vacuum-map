@@ -23,10 +23,14 @@ from .entity import XiaomiCloudMapExtractorEntity
 from .types import XiaomiCloudMapExtractorConfigEntry
 
 
+# Entities only read the coordinator's data, so updates and actions are not serialised.
+PARALLEL_UPDATES = 0
+
+
 @dataclass(frozen=True, kw_only=True)
 class XiaomiCloudMapExtractorSensorEntityDescription(SensorEntityDescription):
     value_fn: Callable[[MapData], StateType]
-    attributes_fn: Callable[[MapData], dict[str, Any]] = lambda _: {}
+    attributes_fn: Callable[[MapData], dict[Any, Any]] = lambda _: {}
 
 
 SENSOR_TYPES: tuple[XiaomiCloudMapExtractorSensorEntityDescription, ...] = (

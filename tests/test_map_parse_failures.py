@@ -22,8 +22,8 @@ from custom_components.robot_vacuum_map.connector.utils.exceptions import (
     FailedMapParseException,
 )
 from custom_components.robot_vacuum_map.connector.vacuums.base.model import VacuumApi, VacuumConfig
+from .entries import make_device
 
-from .conftest import make_device
 
 MODELS = {
     VacuumApi.ROBOROCK: "roborock.vacuum.s5",
@@ -44,7 +44,7 @@ BROKEN_MAPS = {
 def _vacuum(api: VacuumApi):
     model = MODELS[api]
     config = VacuumConfig(
-        connector=MagicMock(),
+        client=MagicMock(),
         device_info=make_device(model=model),
         server="de",
         device_id="123456789",

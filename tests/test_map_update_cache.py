@@ -13,7 +13,7 @@ from homeassistant.const import ATTR_ENTITY_ID, EVENT_STATE_CHANGED
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry as er
-from pytest_homeassistant.common import async_capture_events
+from .harness import async_capture_events
 
 from custom_components.robot_vacuum_map.connector import utils as connector_utils
 from custom_components.robot_vacuum_map.connector.utils.exceptions import (
@@ -40,11 +40,12 @@ from custom_components.robot_vacuum_map.connector.vacuums.vacuum_xiaomi import (
 from custom_components.robot_vacuum_map.const import DOMAIN
 
 from .dreame_map import MD1808_IV, build_frame, encrypted_map, object_name_history
-from .fake_miio import lan_vacuum
+from .fake_miio import ROBOROCK_NEXT_MAP_NAME, lan_vacuum
 from .fake_xiaomi import API, USER_ID, FakeResponse
 from .ijai_map import DEVICE_ID
 from .log_secrets import assert_no_secrets
-from .test_update_cycle import IMAGE, MAP_URL, MD1808, MD1808_MAP_KEY, VENDORS, Vendor, setup_vacuum  # noqa: F401
+from .logs import integration_messages
+from .vacuum_home import IMAGE, MAP_URL, MD1808, MD1808_MAP_KEY, Vendor, VENDORS
 
 FORCE_UPDATE_UNIQUE_ID = f"{DEVICE_ID}_{BUTTON_DOMAIN}_force_update"
 TIMING_RE = re.compile(
@@ -86,7 +87,7 @@ async def _press_force_update(hass: HomeAssistant, vacuum) -> None:
 )
 async def test_unchanged_raw_map_skips_parse_and_render_but_still_downloads(
     hass: HomeAssistant,
-    setup_vacuum,  # noqa: F811
+    setup_vacuum,
     caplog: pytest.LogCaptureFixture,
     model: str,
     vacuum_cls: type,
@@ -122,7 +123,7 @@ async def test_unchanged_raw_map_skips_parse_and_render_but_still_downloads(
 
         # On Roborock, get_map_v1 returns a fresh map_name on every call even when map bytes are unchanged.
         if model == "roborock.vacuum.s5":
-            vacuum.home.lan.roborock_map_name = "map-name-2"
+            vacuum.home.lan.roborock_map_name = ROBOROCK_NEXT_MAP_NAME
 
         events = async_capture_events(hass, EVENT_STATE_CHANGED)
         caplog.clear()
@@ -134,9 +135,9 @@ async def test_unchanged_raw_map_skips_parse_and_render_but_still_downloads(
         assert render_calls == 1
         assert not [e for e in events if e.data.get("entity_id") == IMAGE]
         if model == "roborock.vacuum.s5":
-            assert vacuum.entry.runtime_data.coordinator.data.map_data.map_name == "map-name-2"
+            assert vacuum.entry.runtime_data.coordinator.data.map_data.map_name == ROBOROCK_NEXT_MAP_NAME
 
-        timing_lines = [r.getMessage() for r in caplog.records if TIMING_RE.search(r.getMessage())]
+        timing_lines = [m for m in integration_messages(caplog) if TIMING_RE.search(m)]
         assert timing_lines
         assert "unchanged=True" in timing_lines[-1]
         assert "skipped=parse+render" in timing_lines[-1]
@@ -152,7 +153,7 @@ async def test_unchanged_raw_map_skips_parse_and_render_but_still_downloads(
         assert parse_calls == 2
         assert render_calls == 2
         assert [e for e in events if e.data.get("entity_id") == IMAGE]
-        timing_lines = [r.getMessage() for r in caplog.records if TIMING_RE.search(r.getMessage())]
+        timing_lines = [m for m in integration_messages(caplog) if TIMING_RE.search(m)]
         assert timing_lines
         assert "unchanged=False" in timing_lines[-1]
         assert "skipped=none" in timing_lines[-1]
@@ -160,7 +161,7 @@ async def test_unchanged_raw_map_skips_parse_and_render_but_still_downloads(
 
 async def test_xiaomi_miot_skips_parse_when_unchanged_and_reparses_when_live_position_changes(
     hass: HomeAssistant,
-    setup_vacuum,  # noqa: F811
+    setup_vacuum,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """Xiaomi MIoT always downloads (app edits keep the same map-obj-name), skips parse+render when bytes and live
@@ -220,7 +221,7 @@ async def test_xiaomi_miot_skips_parse_when_unchanged_and_reparses_when_live_pos
 
 async def test_dreame_md1808_skips_url_and_download_when_history_key_unchanged(
     hass: HomeAssistant,
-    setup_vacuum,  # noqa: F811
+    setup_vacuum,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """Dreame md1808 skips URL+download+parse+render when (map_name, enc_key) in 23.3 history is unchanged,
@@ -279,7 +280,7 @@ async def test_dreame_md1808_skips_url_and_download_when_history_key_unchanged(
         assert render_calls == 1
         assert not [e for e in events if e.data.get("entity_id") == IMAGE]
 
-        timing_lines = [r.getMessage() for r in caplog.records if TIMING_RE.search(r.getMessage())]
+        timing_lines = [m for m in integration_messages(caplog) if TIMING_RE.search(m)]
         assert timing_lines
         assert "unchanged=True" in timing_lines[-1]
         assert "skipped=download+parse+render" in timing_lines[-1]
@@ -296,7 +297,7 @@ async def test_dreame_md1808_skips_url_and_download_when_history_key_unchanged(
         assert parse_calls == 2
         assert render_calls == 2
         assert [e for e in events if e.data.get("entity_id") == IMAGE]
-        timing_lines = [r.getMessage() for r in caplog.records if TIMING_RE.search(r.getMessage())]
+        timing_lines = [m for m in integration_messages(caplog) if TIMING_RE.search(m)]
         assert timing_lines
         assert "unchanged=False" in timing_lines[-1]
         assert "skipped=none" in timing_lines[-1]
@@ -305,7 +306,7 @@ async def test_dreame_md1808_skips_url_and_download_when_history_key_unchanged(
 
 async def test_failed_parse_does_not_populate_cache_and_force_update_still_raises(
     hass: HomeAssistant,
-    setup_vacuum,  # noqa: F811
+    setup_vacuum,
 ) -> None:
     """When parsing fails, the cache is not populated and force_update still raises a translated error."""
     vendor = _vendor("dreame.vacuum.p2008")

@@ -11,16 +11,16 @@ from unittest.mock import MagicMock
 import pytest
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
-from pytest_homeassistant.common import MockConfigEntry
+from .harness import MockConfigEntry
 
 from custom_components.robot_vacuum_map import to_configuration
 from custom_components.robot_vacuum_map.connector import XiaomiCloudMapExtractorConnector
 from custom_components.robot_vacuum_map.connector.vacuums.vacuum_ijai import IjaiCloudVacuum
 from custom_components.robot_vacuum_map.const import DOMAIN
 
-from .conftest import make_device
 from .const import ENTRY_DATA, MAC
 from .original_entries import OPTIONS
+from .entries import make_device
 
 IJAI_DATA = {**ENTRY_DATA, "model": "ijai.vacuum.v3", "used_map_api": "IJAI"}
 # The image options v3.0.0-alpha-24 (688fe3e) writes: no fit option.
@@ -48,7 +48,7 @@ async def test_the_option_reaches_the_ijai_vacuum(hass: HomeAssistant, fit: bool
     config = to_configuration(_entry(hass, fit_to_explored=fit))
     connector = XiaomiCloudMapExtractorConnector(MagicMock(), config, None)
 
-    vacuum = connector._create_device(make_device(model="ijai.vacuum.v3"))
+    vacuum = connector._create_device(MagicMock(), make_device(model="ijai.vacuum.v3"))
 
     assert isinstance(vacuum, IjaiCloudVacuum)
     assert vacuum._fit_to_explored is fit

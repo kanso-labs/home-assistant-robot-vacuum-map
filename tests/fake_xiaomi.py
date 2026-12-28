@@ -5,6 +5,15 @@ The connector only uses a narrow slice of ``aiohttp.ClientSession`` (``get``, ``
 ``aiohttp.CookieJar`` so cookies set by responses (``serviceToken``, ``passToken``, ``userId``)
 behave the way they do against the real servers, and it records every request so tests can
 assert what was (and was not) sent, e.g. that no password login happened.
+
+It is as strict as aiohttp and Xiaomi: a detached session refuses requests, every request must
+carry a User-Agent to Xiaomi's servers, the encrypted API wants its RC4 header, and the pre-signed map URL on
+object storage (any host, Xiaomi's own FDS too) refuses (403) a request carrying a header its signature covers but
+the signer did not set (such as Content-Type), as S3/OSS do. It also refuses the cloud session's credentials (its
+cookies, the encrypted API's headers), which real storage merely ignores: the signed URL alone authorises the
+download, so a request carrying the session went through the wrong path and leaks it. The connector reads most errors
+as an outage, which would hide such a mistake, so each one is also kept in ``violations``; the
+autouse ``strict_fake_cloud`` fixture (conftest) fails the test on any of them.
 """
 
 from __future__ import annotations
@@ -16,7 +25,7 @@ import json
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from http.cookies import SimpleCookie
-from typing import Any
+from typing import Any, ClassVar
 
 from aiohttp import ClientTimeout, ConnectionTimeoutError, CookieJar
 from multidict import CIMultiDict
@@ -68,6 +77,9 @@ VERIFY_FINISH = {
     "auth2_end": f"{ACCOUNT}/pass/serviceLoginAuth2/end?context={VERIFY_CONTEXT}&t=end-ticket",
     "tips_page_first": f"{ACCOUNT}/identity/result/check?sid=xiaomiio&context={VERIFY_CONTEXT}&_locale=en_US",
 }
+# How Mi Home refuses a request although it answers: HTTP 426 to `gethome` on the cn host, straight away, for a
+# session imported from the original integration (#130). Only the status was logged; the body is unknown.
+REFUSED_ANSWER = (426, "")
 # What a load balancer in front of Xiaomi answers when the backend is down: not JSON, not 200.
 BAD_GATEWAY_PAGE = "<html><head><title>502 Bad Gateway</title></head><body>nginx</body></html>"
 
@@ -80,6 +92,7 @@ class Request:
     cookies: dict[str, str]
     data: Any
     timeout: ClientTimeout | None = None
+    headers: CIMultiDict[str] = field(default_factory=CIMultiDict)
 
     @property
     def endpoint(self) -> str:
@@ -161,7 +174,13 @@ Handler = Callable[[Request], FakeResponse]
 class FakeXiaomiCloud:
     """Routes requests to handlers registered per endpoint (URL without query)."""
 
+    # Every cloud made in the running test; conftest checks and clears it.
+    created: ClassVar[list["FakeXiaomiCloud"]] = []
+
     def __init__(self) -> None:
+        FakeXiaomiCloud.created.append(self)
+        # Requests aiohttp or Xiaomi would refuse (see the module docstring).
+        self.violations: list[str] = []
         self.routes: dict[tuple[str, str], Handler] = {}
         self.requests: list[Request] = []
         self.responses: list[FakeResponse] = []
@@ -175,6 +194,8 @@ class FakeXiaomiCloud:
         # the request ends only when its timeout runs out; without one, aiohttp's default is 5 minutes,
         # which the fake treats as forever.
         self.hanging_hosts: set[str] = set()
+        # Encrypted API endpoints (full URL) that refuse instead of answering (`refuse`).
+        self.refusals: dict[str, tuple[tuple[int, str], set[str] | None]] = {}
 
     # --- session factory -------------------------------------------------------------
     def session_creator(self) -> "FakeSession":
@@ -203,6 +224,14 @@ class FakeXiaomiCloud:
         """Register an RC4-encrypted Mi Home API endpoint of one region that checks the serviceToken."""
 
         def handler(request: Request) -> FakeResponse:
+            if (refusal := self.refusals.get(request.endpoint)) is not None:
+                answer, refused_tokens = refusal
+                if refused_tokens is None or request.cookies.get("serviceToken") in refused_tokens:
+                    status, body = answer
+                    return FakeResponse(status=status, body=body)
+            if request.headers.get("MIOT-ENCRYPT-ALGORITHM") != "ENCRYPT-RC4":
+                self.violations.append(f"POST {request.endpoint} without MIOT-ENCRYPT-ALGORITHM: ENCRYPT-RC4")
+                return FakeResponse(body='{"code":-1,"message":"unsupported encrypt algorithm"}')
             if request.cookies.get("serviceToken") not in self.valid_service_tokens:
                 # Mi Home answers an expired session with a plain (unencrypted) JSON body.
                 status, body = self.expired_session_answer
@@ -218,6 +247,12 @@ class FakeXiaomiCloud:
             return FakeResponse(body=encrypt_rc4(signed_nonce, json.dumps(payload)))
 
         self.on("POST", f"{api_host(server)}{endpoint}", handler)
+
+    def refuse(
+        self, url: str, answer: tuple[int, str] = REFUSED_ANSWER, *, service_tokens: set[str] | None = None
+    ) -> None:
+        """The encrypted API at `url` answers with a refusal, for every session or only these serviceTokens."""
+        self.refusals[url] = (answer, service_tokens)
 
     def encrypted_rpc(self, endpoint: str, answer: Callable[[dict[str, Any]], Any]) -> None:
         """An encrypted endpoint whose answer depends on the request's decrypted `data` JSON."""
@@ -517,13 +552,36 @@ class FakeXiaomiCloud:
 REDIRECT_STATUSES = (301, 302, 303, 307, 308)
 
 
+# Headers an S3/OSS-style signature covers: a pre-signed GET was signed with none of them, so sending one breaks it.
+SIGNED_STORAGE_HEADERS = ("Content-Type", "Content-MD5")
+# Headers that belong to the cloud session's encrypted API, never to a pre-signed download.
+SESSION_HEADERS = ("Cookie", "MIOT-ENCRYPT-ALGORITHM", "x-xiaomi-protocal-flag-cli")
+# The session's cookies (`XiaomiCloudSessionData.apply_from_parameters`, login and renewal).
+SESSION_COOKIES = ("serviceToken", "yetAnotherServiceToken", "userId", "cUserId", "passToken")
+# Query parameters that make a URL pre-signed: S3, Alibaba OSS, and Xiaomi FDS (`*.fds.api.xiaomi.com`), which is
+# where a Roborock's `getmapfileurl` points.
+SIGNATURE_PARAMS = ("Signature", "X-Amz-Signature", "OSSAccessKeyId", "GalaxyAccessKeyId")
+
+
+def _is_xiaomi(host: str | None) -> bool:
+    """Xiaomi's own servers want the app's User-Agent; the signed map URL on object storage does not."""
+    return host is not None and any(host == d or host.endswith(f".{d}") for d in ("xiaomi.com", "mi.com"))
+
+
+def _is_signed_storage(url: URL) -> bool:
+    """A pre-signed object storage URL: any host outside Xiaomi's, or one of Xiaomi's that carries a signature."""
+    return not _is_xiaomi(url.host) or any(name in url.query for name in SIGNATURE_PARAMS)
+
+
 class FakeSession:
     def __init__(self, cloud: FakeXiaomiCloud) -> None:
         self._cloud = cloud
         self.cookie_jar = CookieJar()
+        self.closed = False
 
     def detach(self) -> None:
-        pass
+        """Like aiohttp: the session lets go of its connector and refuses every later request."""
+        self.closed = True
 
     async def get(self, url, **kwargs) -> FakeResponse:
         return await self._send("GET", url, **kwargs)
@@ -533,32 +591,61 @@ class FakeSession:
 
     async def _send(self, method, url, *, allow_redirects: bool = True, **kwargs) -> FakeResponse:
         timeout = kwargs.pop("timeout", None)
+        headers = CIMultiDict(kwargs.pop("headers", None) or {})
+        target = URL(str(url))
+        endpoint = f"{method} {target.with_query(None)}"
+        if self.closed:
+            self._cloud.violations.append(f"{endpoint} on a detached session")
+            raise RuntimeError("Session is closed")
+        signed_storage = _is_signed_storage(target)
+        if _is_xiaomi(target.host) and not signed_storage and not headers.get("User-Agent"):
+            self._cloud.violations.append(f"{endpoint} without a User-Agent")
         await asyncio.sleep(0)  # a real request yields to the event loop, so concurrent updates interleave
-        if URL(str(url)).host in self._cloud.hanging_hosts:
-            self._cloud.requests.append(Request(method, URL(str(url)), {}, {}, kwargs.get("data"), timeout))
+        if signed_storage and (refused := self._refused_on_signed_storage(target, headers, kwargs.get("cookies"))):
+            # Object storage checks the pre-signed URL against the headers it covers (SignatureDoesNotMatch); the
+            # session's credentials have no business there either (see the module docstring).
+            self._cloud.violations.append(f"{endpoint} with {', '.join(refused)} on a pre-signed storage URL")
+            self._cloud.requests.append(
+                Request(method, target, dict(target.query), {}, kwargs.get("data"), timeout, headers)
+            )
+            return FakeResponse(status=403, body=b"<Error><Code>SignatureDoesNotMatch</Code></Error>", url=target)
+        if target.host in self._cloud.hanging_hosts:
+            self._cloud.requests.append(Request(method, target, {}, {}, kwargs.get("data"), timeout, headers))
             if timeout is None:
                 await asyncio.Event().wait()  # aiohttp's default timeout: 5 minutes, i.e. forever here
             raise TimeoutError()
-        if (gate := self._cloud.gates.get(str(URL(str(url)).with_query(None)))) is not None:
+        if (gate := self._cloud.gates.get(str(target.with_query(None)))) is not None:
             await gate.wait()
-        response = self._request(method, url, timeout=timeout, **kwargs)
+        response = self._request(method, url, timeout=timeout, headers=headers, **kwargs)
         history: list[FakeResponse] = []
         # Like aiohttp: redirects are followed unless the caller asks not to, and kept in `history`.
         while allow_redirects and response.status in REDIRECT_STATUSES and response.headers.get("Location"):
             history.append(response)
             if len(history) > 10:
                 raise AssertionError(f"Redirect loop at {response.url}")
-            response = self._request("GET", response.url.join(URL(response.headers["Location"])), timeout=timeout)
+            response = self._request(
+                "GET", response.url.join(URL(response.headers["Location"])), timeout=timeout, headers=headers
+            )
         response.history = tuple(history)
         return response
 
-    def _request(self, method, url, *, params=None, cookies=None, data=None, timeout=None, **_kwargs) -> FakeResponse:
+    def _refused_on_signed_storage(self, url: URL, headers: CIMultiDict[str], cookies: Any) -> list[str]:
+        """What a pre-signed storage URL refuses in this request: signed headers, session headers or cookies."""
+        sent_cookies = {*self.cookie_jar.filter_cookies(url), *(cookies or {})}
+        return [
+            *(h for h in (*SIGNED_STORAGE_HEADERS, *SESSION_HEADERS) if h in headers),
+            *(f"the {c} cookie" for c in SESSION_COOKIES if c in sent_cookies),
+        ]
+
+    def _request(
+        self, method, url, *, params=None, cookies=None, data=None, timeout=None, headers=None, **_kwargs
+    ) -> FakeResponse:
         url = URL(str(url))
         if params:
             url = url.update_query({k: str(v) for k, v in params.items()})
         sent_cookies = {k: m.value for k, m in self.cookie_jar.filter_cookies(url).items()}
         sent_cookies.update({k: str(v) for k, v in (cookies or {}).items()})
-        request = Request(method, url, dict(url.query), sent_cookies, data, timeout)
+        request = Request(method, url, dict(url.query), sent_cookies, data, timeout, headers or CIMultiDict())
         response = self._cloud.dispatch(request)
         self.cookie_jar.update_cookies(response.cookies, url)
         return response

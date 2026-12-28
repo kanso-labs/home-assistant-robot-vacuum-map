@@ -19,32 +19,29 @@ from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.setup import async_setup_component
-from miio.exceptions import DeviceException
-from pytest_homeassistant.common import MockConfigEntry
+from .harness import MockConfigEntry
 
-from custom_components.robot_vacuum_map.config_flow import XiaomiCloudMapExtractorFlowHandler
 from custom_components.robot_vacuum_map.connector.model import (
     XiaomiCloudMapExtractorConnectorStatus as Status,
 )
 from custom_components.robot_vacuum_map.connector.model import XiaomiCloudMapExtractorData
 from custom_components.robot_vacuum_map.connector.utils.exceptions import (
     DeviceNotFoundException,
-    FailedConnectionException,
     InvalidDeviceTokenException,
     EncryptedMapUnsupportedException,
     MapSavingDisabledException,
 )
 from custom_components.robot_vacuum_map.const import DOMAIN
 from custom_components.robot_vacuum_map.issues import FAILURE_THRESHOLD, LAN_UNREACHABLE_UPDATES
+from custom_components.robot_vacuum_map.defaults import default_colors, default_image_config
 from custom_components.robot_vacuum_map.store import (
     restore_connector_config,
     save_connector_config,
 )
 
-from .conftest import TRANSLATIONS
 from .fake_xiaomi import API, FakeResponse, FakeXiaomiCloud
-from .test_actionable_failures import _other_regions_empty
-from .test_session_lifecycle import DEVICE_ID, list_vacuum_in, stored_session, vacuum_cloud
+from .cloud import DEVICE_ID, list_vacuum_in, other_regions_empty, stored_session, vacuum_cloud
+from .translations import TRANSLATIONS
 
 MAC = "60:1d:9d:3b:87:37"  # the vacuum vacuum_cloud() lists, on "de" at 192.168.1.14
 CLOUD_HOST = "192.168.1.14"
@@ -66,7 +63,7 @@ ENTRY = {
 @pytest.fixture
 def cloud() -> Generator[FakeXiaomiCloud]:
     cloud = vacuum_cloud()
-    _other_regions_empty(cloud)
+    other_regions_empty(cloud)
     with patch(
         "custom_components.robot_vacuum_map.repairs.async_create_clientsession",
         lambda hass: cloud.session_creator(),
@@ -77,15 +74,14 @@ def cloud() -> Generator[FakeXiaomiCloud]:
 async def _unloaded_entry(
     hass: HomeAssistant, cloud: FakeXiaomiCloud, *, title: str = "Viomi V8", **data
 ) -> MockConfigEntry:
-    flow = XiaomiCloudMapExtractorFlowHandler
     entry = MockConfigEntry(
         domain=DOMAIN,
         unique_id=MAC,
         title=title,
         data={**ENTRY, **data},
         options={
-            "image_config": flow._default_image_config(),
-            "colors": flow._default_colors(),
+            "image_config": default_image_config(),
+            "colors": default_colors(),
             "room_colors": {},
             "drawables": ["charger", "path"],
             "sizes": {},
@@ -137,8 +133,7 @@ def _reauth_flows(hass: HomeAssistant) -> list:
 
 FAILURES = {
     "not in the configured region": (DeviceNotFoundException(), "device_not_found"),
-    "token refused (Roborock)": (InvalidDeviceTokenException(), "vacuum_token"),
-    "token refused (MiOT)": (FailedConnectionException(DeviceException("token invalid")), "vacuum_token"),
+    "token refused on the LAN": (InvalidDeviceTokenException("DeviceException"), "vacuum_token"),
     "map download keeps failing": (Status.FAILED_MAP_DOWNLOAD, "map_download_failing"),
 }
 
@@ -558,6 +553,27 @@ async def test_fix_with_a_session_that_cannot_be_renewed_starts_reauth(
     manager, result = await _fix(hass, "device_not_found")
     assert result["step_id"] == "login_needed"
 
+    await manager.async_configure(result["flow_id"], {})
+    await hass.async_block_till_done()
+    assert _reauth_flows(hass)
+
+
+async def test_fix_after_a_background_login_that_needs_the_user_starts_reauth_without_asking_xiaomi(
+    hass: HomeAssistant, cloud: FakeXiaomiCloud, map_connector: MagicMock
+) -> None:
+    """A captcha or verification is only the user's to resolve: the fix doesn't ask Xiaomi again."""
+    entry = await _entry(hass, cloud, map_connector)
+    _fails(map_connector, DeviceNotFoundException())
+    await _updates(entry, FAILURE_THRESHOLD)
+    stored = await restore_connector_config(hass, MAC)
+    stored.needs_user = "captcha_required"
+    await save_connector_config(hass, MAC, stored)
+    cloud.requests.clear()
+
+    manager, result = await _fix(hass, "device_not_found")
+
+    assert result["step_id"] == "login_needed"
+    assert cloud.requests == []
     await manager.async_configure(result["flow_id"], {})
     await hass.async_block_till_done()
     assert _reauth_flows(hass)

@@ -39,29 +39,23 @@ from custom_components.robot_vacuum_map.connector.utils.exceptions import (
 )
 from custom_components.robot_vacuum_map.connector.vacuums.base.model import VacuumApi
 from custom_components.robot_vacuum_map.connector.vacuums.vacuum_dreame import DreameCloudVacuum
-from custom_components.robot_vacuum_map.connector.xiaomi_cloud.connector import XiaomiCloudConnector
+from custom_components.robot_vacuum_map.connector.xiaomi_cloud.client import XiaomiCloudClient
 from custom_components.robot_vacuum_map.const import DOMAIN
+from custom_components.robot_vacuum_map.connector.vacuums.base.lan import call_lan
 from custom_components.robot_vacuum_map.coordinator import (
     XiaomiCloudMapExtractorDataUpdateCoordinator,
 )
 
 from . import log_secrets
-from .const import HOST, TOKEN
+from .const import HOST, TOKEN, VACUUM_DEVICE
 from .fake_xiaomi import ACCOUNT, API, SSECURITY, STS, USER_ID, FakeResponse, Request, FakeXiaomiCloud, connection_timeout
 from .ijai_map import MAC as IJAI_MAC
 from .ijai_map import WIFI_SN, encrypt_map, map_key
 from .log_secrets import MAP_URL_SIGNATURE, PASSWORD
-from .test_cloud_session import stored_config
-from .test_session_lifecycle import (  # noqa: F401
-    DEVICE_ID,
-    MAP_URL,
-    SessionSaver,
-    make_connector,
-    map_configuration,
-    no_map_parsing,
-    stored_session,
-    vacuum_cloud,
-)
+from .cloud import DEVICE_ID, make_connector, map_configuration, MAP_URL, SessionSaver, stored_config, stored_session, vacuum_cloud
+
+# Map parsing is not under test; the session handling around the download is.
+pytestmark = pytest.mark.usefixtures("no_map_parsing")
 
 # The real parser, not the stub `no_map_parsing` puts in for the Viomi tests.
 DREAME_DECODE_AND_PARSE = DreameCloudVacuum.decode_and_parse
@@ -89,7 +83,7 @@ async def test_password_login_and_captcha(debug_log) -> None:
     cloud = FakeXiaomiCloud()
     cloud.password_login("captcha")
     cloud.pass_token_login(accepted=False)
-    connector = XiaomiCloudConnector(cloud.session_creator, server="de")
+    connector = XiaomiCloudClient(cloud.session_creator, server="de")
     with pytest.raises(CaptchaRequiredException):
         await connector.login_with_credentials("user@example.com", PASSWORD)
 
@@ -105,7 +99,7 @@ async def test_email_verification(debug_log) -> None:
     cloud.pass_token_login(accepted=False)
     cloud.password_login("two_factor")
     cloud.email_verification("verified-service-token")
-    connector = XiaomiCloudConnector(cloud.session_creator, server="de")
+    connector = XiaomiCloudClient(cloud.session_creator, server="de")
     with pytest.raises(TwoFactorAuthRequiredException) as verification:
         await connector.login_with_credentials("user@example.com", PASSWORD)
 
@@ -117,7 +111,7 @@ async def test_email_verification(debug_log) -> None:
 async def test_qr_login(debug_log) -> None:
     cloud = FakeXiaomiCloud()
     cloud.qr_login("qr-service-token")
-    connector = XiaomiCloudConnector(cloud.session_creator, server="de")
+    connector = XiaomiCloudClient(cloud.session_creator, server="de")
 
     await connector.login_with_qr_get_code()
     await connector.login_with_qr_wait_for_completion()
@@ -144,7 +138,7 @@ async def test_renewal_from_restored_config(debug_log) -> None:
     cloud = FakeXiaomiCloud()
     cloud.pass_token_login()
     cloud.sts_issuing("renewed-service-token")
-    connector = await XiaomiCloudConnector.from_config(stored_config(), cloud.session_creator)
+    connector = await XiaomiCloudClient.from_config(stored_config(), cloud.session_creator)
 
     assert await connector.renew_session() is True
     assert_no_secrets(debug_log)
@@ -163,7 +157,7 @@ async def test_failed_qr_long_poll(debug_log, status: int, expected: type[Except
     cloud.qr_login("qr-service-token")
     cloud.on("GET", f"{ACCOUNT}/longPolling/poll",
              lambda r: FakeResponse(status=status, body=f'{{"code": 70016, "desc": "error for {r.url}"}}'))
-    connector = XiaomiCloudConnector(cloud.session_creator, server="de")
+    connector = XiaomiCloudClient(cloud.session_creator, server="de")
     await connector.login_with_qr_get_code()
 
     with pytest.raises(expected):
@@ -207,7 +201,7 @@ async def test_failed_email_verification(debug_log) -> None:
     cloud.password_login("two_factor")
     cloud.on("POST", f"{ACCOUNT}/identity/auth/verifyEmail",
              lambda r: FakeResponse(status=500, body=f"error for {r.url}"))
-    connector = XiaomiCloudConnector(cloud.session_creator, server="de")
+    connector = XiaomiCloudClient(cloud.session_creator, server="de")
     with pytest.raises(TwoFactorAuthRequiredException) as verification:
         await connector.login_with_credentials("user@example.com", PASSWORD)
 
@@ -302,7 +296,7 @@ async def test_qr_login_sts_timeout_message(debug_log) -> None:
     cloud = FakeXiaomiCloud()
     cloud.qr_login("qr-service-token")
     cloud.on("GET", STS, connection_timeout)
-    connector = XiaomiCloudConnector(cloud.session_creator, server="de")
+    connector = XiaomiCloudClient(cloud.session_creator, server="de")
     await connector.login_with_qr_get_code()
 
     with pytest.raises(FailedConnectionException) as err:
@@ -397,7 +391,7 @@ def _password_login_cloud() -> FakeXiaomiCloud:
 
 
 async def _password_login_with_captcha(cloud: FakeXiaomiCloud) -> list[Exception]:
-    connector = XiaomiCloudConnector(cloud.session_creator, server="de")
+    connector = XiaomiCloudClient(cloud.session_creator, server="de")
     try:
         await connector.login_with_credentials("user@example.com", PASSWORD)
     except CaptchaRequiredException:
@@ -422,7 +416,7 @@ def _email_verification_cloud() -> FakeXiaomiCloud:
 
 
 async def _email_verification(cloud: FakeXiaomiCloud) -> list[Exception]:
-    connector = XiaomiCloudConnector(cloud.session_creator, server="de")
+    connector = XiaomiCloudClient(cloud.session_creator, server="de")
     try:
         await connector.login_with_credentials("user@example.com", PASSWORD)
     except TwoFactorAuthRequiredException as verification:
@@ -442,7 +436,7 @@ def _qr_login_cloud() -> FakeXiaomiCloud:
 
 
 async def _qr_login(cloud: FakeXiaomiCloud) -> list[Exception]:
-    connector = XiaomiCloudConnector(cloud.session_creator, server="de")
+    connector = XiaomiCloudClient(cloud.session_creator, server="de")
     try:
         await connector.login_with_qr_get_code()
         await connector.login_with_qr_wait_for_completion()
@@ -524,6 +518,18 @@ def test_connection_failure_repr_is_redacted() -> None:
     assert repr(err) == f"FailedConnectionException({str(err)!r})"
 
 
+def test_connection_failure_names_no_device_id() -> None:
+    """aiohttp quotes the whole URL, and a cloud RPC call's path ends in the device id."""
+    did = VACUUM_DEVICE["device_id"]
+    err = FailedConnectionException(
+        TimeoutError(f"Connection timeout to host {API}/v2/home/rpc/{did}?ssecurity={SSECURITY}&signature=s")
+    )
+
+    assert did not in str(err)
+    assert SSECURITY not in str(err)
+    assert "/v2/home/rpc/<device id>?<redacted>" in str(err)
+
+
 _LOG_METHODS = {"debug", "info", "warning", "error", "exception", "critical", "log"}
 
 
@@ -556,17 +562,25 @@ def test_no_log_line_prints_a_repr() -> None:
 
 
 VACUUM_ERRORS = {
-    "python-miio error a vendor lets through": (
-        DeviceException(f"Unable to discover the device {HOST}"), "vacuum_unreachable"),
-    "token refused on the LAN (Xiaomi, Ijai)": (
-        FailedConnectionException(DeviceException(f"Unable to decrypt, token is invalid? {HOST}")),
+    "vacuum off the LAN": (DeviceException(f"Unable to discover the device {HOST}"), "vacuum_unreachable"),
+    "token refused on the LAN": (
+        DeviceException(f"Got checksum error which indicates use of an invalid token ({HOST})"),
         "vacuum_token_refused"),
 }
 
 
-@pytest.mark.parametrize(("raised", "key"), VACUUM_ERRORS.values(), ids=VACUUM_ERRORS.keys())
-async def test_vacuum_error_in_update_failure(hass, raised: Exception, key: str) -> None:
-    """Home Assistant logs the update failure's message with every failed update."""
+@pytest.mark.parametrize(("miio_error", "key"), VACUUM_ERRORS.values(), ids=VACUUM_ERRORS.keys())
+async def test_vacuum_error_in_update_failure(hass, miio_error: Exception, key: str) -> None:
+    """Home Assistant logs the update failure's message with every failed update; python-miio's error
+    leaves the vendor classes only as the integration's own exception (`call_lan`)."""
+
+    def lan_call() -> None:
+        raise miio_error
+
+    with pytest.raises(Exception) as caught:
+        await call_lan(lan_call)
+    raised = caught.value
+    assert raised.__cause__ is None and raised.__suppress_context__, "a logged traceback would print it"
     connector = MagicMock()
     connector.get_data = AsyncMock(side_effect=raised)
     coordinator = XiaomiCloudMapExtractorDataUpdateCoordinator(hass, connector)
@@ -575,10 +589,7 @@ async def test_vacuum_error_in_update_failure(hass, raised: Exception, key: str)
         await coordinator.update_data()
 
     assert failure.value.translation_key == key
-    texts = [str(failure.value), repr(failure.value)]
-    if isinstance(raised, FailedConnectionException):  # the integration's own: redacted itself
-        texts += [str(raised), repr(raised)]
-    assert not log_secrets.leaked(texts)
+    assert not log_secrets.leaked([str(failure.value), repr(failure.value), str(raised), repr(raised)])
 
 
 @pytest.mark.usefixtures("no_store", "cloud_connector")
@@ -587,7 +598,7 @@ async def test_unreachable_roborock_in_config_flow(hass, debug_log) -> None:
     vacuum = MagicMock()
     vacuum.status.side_effect = DeviceException(f"Unable to discover the device {HOST}")
     with patch(
-        "custom_components.robot_vacuum_map.flow.vacuum.RoborockVacuum", return_value=vacuum
+        "custom_components.robot_vacuum_map.connector.vacuums.vacuum_roborock.RoborockVacuum", return_value=vacuum
     ):
         result = await hass.config_entries.flow.async_init(DOMAIN, context={"source": SOURCE_USER})
         result = await hass.config_entries.flow.async_configure(result["flow_id"], {"next_step_id": "auth_credentials"})
