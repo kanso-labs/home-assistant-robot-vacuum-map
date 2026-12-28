@@ -43,11 +43,12 @@ Then download **Robot Vacuum Map** and restart Home Assistant.
    for them in turn.
 2. Choose the vacuum, if the account has more than one.
 3. Confirm the vacuum's local address and token, which come from the cloud, and
-   the map API, which is detected from the model.
+   the map format, which is detected from the model.
 
 The map can be adjusted afterwards from the integration's **Configure** button:
 the image's scale, rotation and trimming, its colours, the rooms' colours, which
-elements are drawn, and their sizes.
+elements are drawn, and their sizes. The vacuum's address, token and map format
+are changed from **Reconfigure** on the integration's entry.
 
 A new entry draws the map four times the size of the cloud map's grid, with the
 elements' sizes multiplied to match. An entry set up before 0.8.0 keeps drawing
@@ -105,7 +106,8 @@ The diagnostics download on the integration's device holds the last map, both as
 downloaded and as parsed, with the credentials, token, address and MAC removed.
 For a vacuum on the Xiaomi map API it also holds the last value read from each
 MIoT property, and for the Xiaomi Robot Vacuum S20+ the last trajectory
-downloaded, with the account and device IDs taken out of object names.
+downloaded, with the account and device IDs taken out of object names. Its
+`health` part says how each step of the last updates went, without the map.
 
 ## Development
 
