@@ -4,6 +4,7 @@
       "already_configured": "Device is already configured",
       "already_in_progress": "Configuration flow is already in progress",
       "cloud_no_devices": "No vacuums found for this Xiaomi Cloud account.",
+      "entry_removed": "This vacuum was removed. Add it again to set it up.",
       "reauth_successful": "Re-authentication was successful",
       "reauth_wrong_vacuum": "The selected vacuum is not the one this entry was configured for.",
       "reconfigure_successful": "The vacuum's settings were saved and the integration reloaded.",

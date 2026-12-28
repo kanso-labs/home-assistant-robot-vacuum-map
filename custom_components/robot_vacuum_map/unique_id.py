@@ -18,6 +18,7 @@ from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.device_registry import CONNECTION_NETWORK_MAC, format_mac
 
 from .const import DOMAIN
+from .store import STAGED_LOGINS
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -33,7 +34,9 @@ def unique_id_taken(hass: HomeAssistant, unique_id: str, entry_id: str | None = 
 @callback
 def async_fill_unique_id(hass: HomeAssistant, entry: ConfigEntry) -> None:
     """Give an entry without unique id the stored MAC (`format_mac`), unless another entry has it."""
-    if entry.unique_id is not None or not (mac := entry.data.get(CONF_MAC)):
+    if entry.unique_id is not None or entry.entry_id in hass.data.get(STAGED_LOGINS, {}):
+        return
+    if not (mac := entry.data.get(CONF_MAC)):
         return
     if unique_id_taken(hass, mac := format_mac(mac), entry.entry_id):
         return
