@@ -11,33 +11,12 @@ import json
 
 from freezegun.api import FrozenDateTimeFactory
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers import device_registry as dr
-from homeassistant.helpers import entity_registry as er
 
-from custom_components.robot_vacuum_map.xiaomi_home import XIAOMI_HOME_DOMAIN
-
-from .harness import MockConfigEntry
 from .ijai_map import DEVICE_ID
 from .vacuum_home import IMAGE, VENDORS
+from .xiaomi_home_vacuum import POSITION, VACUUM, add_xiaomi_home
 
 S20_PLUS = next(vendor for vendor in VENDORS if vendor.model == "xiaomi.vacuum.b108gl")
-VACUUM, POSITION = "vacuum.s20", "sensor.s20_position"
-
-
-def _xiaomi_home(hass: HomeAssistant) -> None:
-    """Xiaomi Home's vacuum and position sensor for the S20+."""
-    entry = MockConfigEntry(domain=XIAOMI_HOME_DOMAIN)
-    entry.add_to_hass(hass)
-    device = dr.async_get(hass).async_get_or_create(
-        config_entry_id=entry.entry_id, identifiers={(XIAOMI_HOME_DOMAIN, f"de_{DEVICE_ID}")}
-    )
-    prefix = f"xiaomi_home.xiaomi_de_{DEVICE_ID}_b108gl"
-    for entity_id, unique_id in ((VACUUM, f"{prefix}_s_2_vacuum"), (POSITION, f"{prefix}_vacuum_position_p_7_4")):
-        domain, object_id = entity_id.split(".")
-        er.async_get(hass).async_get_or_create(
-            domain, XIAOMI_HOME_DOMAIN, unique_id, config_entry=entry, device_id=device.id,
-            suggested_object_id=object_id,
-        )
 
 
 async def _move(hass: HomeAssistant, x: int, y: int) -> None:
@@ -53,7 +32,7 @@ def _robot(vacuum) -> tuple[float, float]:
 async def test_each_position_xiaomi_home_reports_redraws_the_map(
     hass: HomeAssistant, setup_vacuum, freezer: FrozenDateTimeFactory
 ) -> None:
-    _xiaomi_home(hass)
+    add_xiaomi_home(hass, DEVICE_ID)
     hass.states.async_set(VACUUM, "cleaning")
     await _move(hass, 10, 10)
     vacuum = setup_vacuum(S20_PLUS, ["charger", "path", "vacuum_position"])
@@ -78,7 +57,7 @@ async def test_the_update_policy_takes_the_status_from_xiaomi_home(
     hass: HomeAssistant, setup_vacuum, freezer: FrozenDateTimeFactory
 ) -> None:
     """The vacuum on the LAN says it cleans all along; Xiaomi Home's activity is what counts."""
-    _xiaomi_home(hass)
+    add_xiaomi_home(hass, DEVICE_ID)
     hass.states.async_set(VACUUM, "docked")
     await _move(hass, 10, 10)
     vacuum = setup_vacuum(S20_PLUS)
@@ -100,7 +79,7 @@ async def test_the_update_policy_takes_the_status_from_xiaomi_home(
 
 
 async def test_the_map_is_not_redrawn_while_update_map_is_off(hass: HomeAssistant, setup_vacuum) -> None:
-    _xiaomi_home(hass)
+    add_xiaomi_home(hass, DEVICE_ID)
     hass.states.async_set(VACUUM, "cleaning")
     await _move(hass, 10, 10)
     vacuum = setup_vacuum(S20_PLUS)

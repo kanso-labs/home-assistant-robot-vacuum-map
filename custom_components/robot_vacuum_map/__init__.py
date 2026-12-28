@@ -19,9 +19,8 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import issue_registry as ir
-from homeassistant.exceptions import ConfigEntryAuthFailed
+from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady, HomeAssistantError
 from homeassistant.helpers.aiohttp_client import async_create_clientsession
-from homeassistant.helpers.device_registry import format_mac
 from vacuum_map_parser_base.config.color import ColorsPalette, SupportedColor
 from vacuum_map_parser_base.config.drawable import Drawable
 from vacuum_map_parser_base.config.image_config import ImageConfig, TrimConfig
@@ -60,7 +59,17 @@ from .issues import (
     async_warn_unknown_format,
     issue_ids,
 )
-from .store import remove_connector_config, restore_connector_config, save_connector_config
+from .store import (
+    STAGED_LOGINS,
+    login_guard,
+    has_committed_owner,
+    owns_session,
+    UNSAVED_SESSIONS,
+    parse_session_data,
+    remove_connector_config,
+    restore_connector_config,
+    save_connector_config,
+)
 from .types import XiaomiCloudMapExtractorConfigEntry, XiaomiCloudMapExtractorRuntimeData
 from .unique_id import async_fill_unique_id, async_follow_device_id
 from .xiaomi_home import XiaomiHomeProperties, xiaomi_home_device_id
@@ -95,6 +104,9 @@ def _async_enable_force_update_button(
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: XiaomiCloudMapExtractorConfigEntry) -> bool:
+    if entry.entry_id in hass.data.get(STAGED_LOGINS, {}):
+        raise ConfigEntryNotReady("Waiting for the first login to finish")
+    unreadable_session: list[str] = []
     async_fill_unique_id(hass, entry)
     async_follow_device_id(hass, entry)
     _async_enable_force_update_button(hass, entry)
@@ -118,17 +130,43 @@ async def async_setup_entry(hass: HomeAssistant, entry: XiaomiCloudMapExtractorC
     def session_creator() -> ClientSession:
         return async_create_clientsession(hass)
 
-    unreadable_session: list[str] = []
-    session_config = await restore_connector_config(hass, mac, unreadable_session.append)
+    current = login_guard(hass, mac)
+    # A session an earlier setup could not store: it is newer than the stored one.
+    unsaved = hass.data.get(UNSAVED_SESSIONS, {}).get(entry.entry_id)
+    session_config = None
+    if unsaved is None:
+        try:
+            session_config = await restore_connector_config(hass, mac, unreadable_session.append)
+        except (HomeAssistantError, OSError) as err:
+            unreadable_session.append(type(err).__name__)
+    else:
+        session_config = parse_session_data(unsaved, unreadable_session.append)
 
     async def session_saver(config: XiaomiCloudClientConfig) -> None:
         # Renewed sessions and background logins must survive a restart, otherwise every restart
         # after the stored session expires means another password login (and another captcha).
-        await save_connector_config(hass, mac, config)
+        try:
+            await save_connector_config(hass, mac, config, owner=entry, current=current)
+        except Exception:
+            if current() and owns_session(hass, entry, mac):
+                hass.data.setdefault(UNSAVED_SESSIONS, {})[entry.entry_id] = config
+            raise
 
     xcme_connector = XiaomiCloudMapExtractorConnector(
         session_creator, xcme_configuration, session_config, session_saver
     )
+    if unsaved is not None:
+        try:
+            await save_connector_config(
+                hass, mac, unsaved, owner=entry,
+                current=lambda: current() and hass.data.get(UNSAVED_SESSIONS, {}).get(entry.entry_id) is unsaved,
+            )
+        except Exception as err:
+            error_type = type(err).__name__
+            xcme_connector.health.record(
+                "cloud_session", "degraded", "session_save_failed", {"error_type": error_type}
+            )
+            _LOGGER.warning("Could not save the Xiaomi Cloud session (%s). Using it in memory", error_type)
     for error_type in unreadable_session:
         xcme_connector.health.record(
             "cloud_session", "degraded", "stored_session_unreadable", {"error_type": error_type}
@@ -155,12 +193,9 @@ async def async_remove_entry(hass: HomeAssistant, entry: XiaomiCloudMapExtractor
     async_clear_entry_state(hass, entry.entry_id)
     for issue_id in issue_ids(entry.entry_id):
         ir.async_delete_issue(hass, DOMAIN, issue_id)
-    mac = entry.data.get(CONF_MAC)
-    if mac and not any(
-        other.data.get(CONF_MAC) and format_mac(other.data[CONF_MAC]) == format_mac(mac)
-        for other in hass.config_entries.async_entries(DOMAIN)
-        if other.entry_id != entry.entry_id
-    ):
+    hass.data.get(UNSAVED_SESSIONS, {}).pop(entry.entry_id, None)
+    mac = entry.data.get(CONF_MAC) or hass.data.get(STAGED_LOGINS, {}).get(entry.entry_id)
+    if mac and not has_committed_owner(hass, mac, excluding=entry):
         # The stored session holds the password and session tokens; it must not outlive the entry.
         await remove_connector_config(hass, mac)
 

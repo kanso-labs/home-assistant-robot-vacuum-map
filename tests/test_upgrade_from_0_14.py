@@ -33,6 +33,7 @@ from .former_releases import (
 )
 from .harness import mock_restore_cache_with_extra_data
 from .vacuum_home import VENDORS, VacuumHome
+from .xiaomi_home_vacuum import POSITION, VACUUM, add_xiaomi_home
 
 S20_PLUS = next(vendor for vendor in VENDORS if vendor.model == DATA_0_14["model"])
 
@@ -57,12 +58,19 @@ async def test_entry_from_0_14_sets_up_with_its_options(
     assert not ir.async_get(hass).issues
 
 
+@pytest.mark.parametrize("xiaomi_home", [False, True])
 async def test_entry_from_0_14_keeps_its_entity_ids_and_device(
-    hass: HomeAssistant, hass_storage: dict[str, Any], map_connector: MagicMock
+    hass: HomeAssistant, hass_storage: dict[str, Any], map_connector: MagicMock, xiaomi_home: bool
 ) -> None:
+    """Also beside Xiaomi Home, whose device 0.14.2 stored as the map device's via device."""
+    map_connector.position_property.return_value = (7, 4)
     entry = add_0_14_entry(hass, hass_storage)
     devices, registry = dr.async_get(hass), er.async_get(hass)
     [device] = dr.async_entries_for_config_entry(devices, entry.entry_id)
+    via_device_id = None
+    if xiaomi_home:
+        via_device_id = add_xiaomi_home(hass, DEVICE_ID).id
+        devices.async_update_device(device.id, via_device_id=via_device_id)
     before = {e.entity_id: (e.id, e.unique_id, e.disabled_by) for e in er.async_entries_for_config_entry(
         registry, entry.entry_id)}
 
@@ -75,6 +83,7 @@ async def test_entry_from_0_14_keeps_its_entity_ids_and_device(
     }
     assert {e.device_id for e in entities} == {device.id}
     assert [d.id for d in dr.async_entries_for_config_entry(devices, entry.entry_id)] == [device.id]
+    assert devices.async_get(device.id).via_device_id == via_device_id
     for key in ENABLED_0_14:
         assert hass.states.get(ENTITIES_0_14[key]) is not None
 
@@ -108,10 +117,18 @@ async def test_the_update_map_switch_of_0_14_keeps_its_choice(
     map_connector.set_auto_updating.assert_called_once_with(updating)
 
 
+@pytest.mark.parametrize("xiaomi_home", [False, True])
 async def test_the_session_of_0_14_downloads_the_map_without_a_login(
-    hass: HomeAssistant, hass_storage: dict[str, Any]
+    hass: HomeAssistant, hass_storage: dict[str, Any], xiaomi_home: bool
 ) -> None:
-    """On the real connector: the stored token goes to the cloud, and the map comes back drawn."""
+    """On the real connector: the stored token goes to the cloud, and the map comes back drawn.
+
+    With Xiaomi Home, the robot is where its position sensor says, and moves when that does.
+    """
+    if xiaomi_home:
+        add_xiaomi_home(hass, DEVICE_ID)
+        hass.states.async_set(VACUUM, "cleaning")
+        hass.states.async_set(POSITION, '{"position":[10,10,0]}')
     entry = add_0_14_entry(hass, hass_storage)
     session = {**SESSION_0_14["connector_config"], "user_id": USER_ID, "c_user_id": C_USER_ID, "ssecurity": SSECURITY}
     hass_storage[f"{DOMAIN}_{MAC}"]["data"] = {"connector_config": session}
@@ -131,6 +148,14 @@ async def test_the_session_of_0_14_downloads_the_map_without_a_login(
     assert coordinator.last_update_success
     assert coordinator.data.map_image
     assert home.downloads == 1
+    if xiaomi_home:
+        robot = coordinator.data.map_data.vacuum_position
+        assert (robot.x, robot.y) == (10, 10)
+        hass.states.async_set(POSITION, '{"position":[200,100,0]}')
+        await hass.async_block_till_done(wait_background_tasks=True)
+        robot = coordinator.data.map_data.vacuum_position
+        assert (robot.x, robot.y) == (200, 100)
+        assert home.downloads == 1
     assert not home.cloud.calls(SERVICE_LOGIN)
     assert not home.cloud.calls(SERVICE_LOGIN_AUTH2)
     assert not hass.config_entries.flow.async_progress_by_handler(DOMAIN)
