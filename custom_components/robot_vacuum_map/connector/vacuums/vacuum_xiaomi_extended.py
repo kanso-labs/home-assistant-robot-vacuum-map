@@ -24,10 +24,11 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Any, Self
 
-from miio.exceptions import DeviceException
 from vacuum_map_parser_base.map_data import MapData
 
+from .base.lan import LAN_FAILURES
 from .base.model import VacuumConfig
+from .base.vacuum_base import MapDownload
 from .vacuum_xiaomi import XiaomiCloudVacuum
 from .xiaomi_miot import Property, as_int, layout_for, object_name, vacuum_position
 from .xiaomi_miot_extended import (
@@ -111,6 +112,10 @@ class ExtendedXiaomiCloudVacuum(XiaomiCloudVacuum):
         self._status: int | None = None
         self._drawn_position: Any = None
         self._s20 = _S20_FAMILY.get(self.model)
+        # What the mop runs are drawn with, over the map the parser drew.
+        self._drawables = vacuum_config.drawables
+        self._sizes = vacuum_config.sizes
+        self._palette = vacuum_config.palette
         self._parser_hooks = _ParserHooks(self)
         # 2-11 and 2-12 as last read, None where they could not be.
         self._areas: Any = None
@@ -206,9 +211,9 @@ class ExtendedXiaomiCloudVacuum(XiaomiCloudVacuum):
 
     # --- the S20+ ----------------------------------------------------------------------------------------
 
-    async def get_map(self: Self) -> tuple[MapData, bytes]:
+    async def get_map(self: Self, *, map_needed: bool = False) -> MapDownload:
         try:
-            return await super().get_map()
+            return await super().get_map(map_needed=map_needed)
         except Exception:
             # What failed may be a download kept from an earlier update, so the next downloads everything.
             self._downloads.clear()
@@ -232,7 +237,7 @@ class ExtendedXiaomiCloudVacuum(XiaomiCloudVacuum):
         else:
             try:
                 regions = await self._read_lan(regions_properties)
-            except DeviceException:
+            except LAN_FAILURES:
                 regions = {}  # the map's own areas and walls stand
         self._areas, self._walls = regions.get(self._s20.areas), regions.get(self._s20.walls)
         return state
